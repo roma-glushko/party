@@ -125,14 +125,17 @@ impl<'a> TypeChecker<'a> {
         };
 
         // Built-in events
-        tc.events.insert("null".to_string(), EventInfo { payload: None });
-        tc.events.insert("halt".to_string(), EventInfo { payload: None });
+        tc.events
+            .insert("null".to_string(), EventInfo { payload: None });
+        tc.events
+            .insert("halt".to_string(), EventInfo { payload: None });
 
         tc
     }
 
     fn err(&mut self, msg: impl Into<String>, span: Span) {
-        self.errors.push(CompileError::from_offset(msg, self.source, span.start));
+        self.errors
+            .push(CompileError::from_offset(msg, self.source, span.start));
     }
 
     /// The spec monitor whose code `ctx` is cannot `action`.
@@ -163,23 +166,31 @@ impl<'a> TypeChecker<'a> {
         // may have Foreign("TUP") instead of the actual typedef)
         let event_names: Vec<String> = self.events.keys().cloned().collect();
         for name in event_names {
-            if let Some(info) = self.events.get(&name).cloned() {
-                if let Some(ref payload) = info.payload {
-                    if matches!(payload, PResolvedType::Foreign(_)) {
-                        // Re-resolve using updated typedefs
-                        // Find the original AST type to re-resolve
-                        // Simple approach: if it's Foreign("X") and we now have typedef "X", update
-                        if let PResolvedType::Foreign(tname) = payload {
-                            if let Some(resolved) = self.typedefs.get(tname) {
-                                self.events.insert(name, EventInfo {
-                                    payload: Some(PResolvedType::TypeDef(tname.clone(), Box::new(resolved.clone()))),
-                                });
-                            } else if self.enums.contains_key(tname) {
-                                self.events.insert(name, EventInfo {
-                                    payload: Some(PResolvedType::Enum(tname.clone())),
-                                });
-                            }
-                        }
+            if let Some(info) = self.events.get(&name).cloned()
+                && let Some(ref payload) = info.payload
+                && matches!(payload, PResolvedType::Foreign(_))
+            {
+                // Re-resolve using updated typedefs
+                // Find the original AST type to re-resolve
+                // Simple approach: if it's Foreign("X") and we now have typedef "X", update
+                if let PResolvedType::Foreign(tname) = payload {
+                    if let Some(resolved) = self.typedefs.get(tname) {
+                        self.events.insert(
+                            name,
+                            EventInfo {
+                                payload: Some(PResolvedType::TypeDef(
+                                    tname.clone(),
+                                    Box::new(resolved.clone()),
+                                )),
+                            },
+                        );
+                    } else if self.enums.contains_key(tname) {
+                        self.events.insert(
+                            name,
+                            EventInfo {
+                                payload: Some(PResolvedType::Enum(tname.clone())),
+                            },
+                        );
                     }
                 }
             }
@@ -217,7 +228,10 @@ impl<'a> TypeChecker<'a> {
         match decl {
             TopDecl::EventDecl(e) => {
                 if e.name == "null" || e.name == "halt" {
-                    self.err(format!("cannot declare reserved event '{}'", e.name), e.span);
+                    self.err(
+                        format!("cannot declare reserved event '{}'", e.name),
+                        e.span,
+                    );
                     return;
                 }
                 if self.events.contains_key(&e.name) {
@@ -252,10 +266,8 @@ impl<'a> TypeChecker<'a> {
                     }
                     None => {
                         // Foreign type
-                        self.typedefs.insert(
-                            td.name.clone(),
-                            PResolvedType::Foreign(td.name.clone()),
-                        );
+                        self.typedefs
+                            .insert(td.name.clone(), PResolvedType::Foreign(td.name.clone()));
                     }
                 }
             }
@@ -282,7 +294,10 @@ impl<'a> TypeChecker<'a> {
                         for val in &param.values {
                             if !seen.insert(val) {
                                 self.err(
-                                    format!("duplicate value {} in parameter range for '{}'", val, param.name),
+                                    format!(
+                                        "duplicate value {} in parameter range for '{}'",
+                                        val, param.name
+                                    ),
                                     t.span,
                                 );
                             }
@@ -305,7 +320,10 @@ impl<'a> TypeChecker<'a> {
 
     fn register_machine(&mut self, m: &MachineDecl) {
         if self.machines.contains_key(&m.name) {
-            self.err(format!("duplicate machine declaration '{}'", m.name), m.span);
+            self.err(
+                format!("duplicate machine declaration '{}'", m.name),
+                m.span,
+            );
             return;
         }
 
@@ -331,14 +349,20 @@ impl<'a> TypeChecker<'a> {
         // Register states
         for state in &m.body.states {
             if info.states.contains(&state.name) {
-                self.err(format!("duplicate state '{}' in machine '{}'", state.name, m.name), state.span);
+                self.err(
+                    format!("duplicate state '{}' in machine '{}'", state.name, m.name),
+                    state.span,
+                );
                 continue;
             }
             info.states.push(state.name.clone());
 
             if state.is_start {
                 if info.start_state.is_some() {
-                    self.err(format!("multiple start states in machine '{}'", m.name), state.span);
+                    self.err(
+                        format!("multiple start states in machine '{}'", m.name),
+                        state.span,
+                    );
                 } else {
                     info.start_state = Some(state.name.clone());
                 }
@@ -367,14 +391,15 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Determine entry payload from start state
-        if let Some(start_name) = &info.start_state {
-            if let Some(sh) = info.state_handlers.get(start_name) {
-                info.entry_payload = sh.entry_param_type.clone();
-            }
+        if let Some(start_name) = &info.start_state
+            && let Some(sh) = info.state_handlers.get(start_name)
+        {
+            info.entry_payload = sh.entry_param_type.clone();
         }
 
         // Also register as an interface
-        self.interfaces.insert(m.name.clone(), info.entry_payload.clone());
+        self.interfaces
+            .insert(m.name.clone(), info.entry_payload.clone());
 
         self.machines.insert(m.name.clone(), info);
     }
@@ -397,15 +422,16 @@ impl<'a> TypeChecker<'a> {
                         if let Some(param) = &handler.param {
                             info.entry_param_type = Some(self.resolve_type(&param.ty));
                         }
-                        info.entry = EntryDecl::Inline(handler.param.as_ref().map(|p| p.ty.clone()));
+                        info.entry =
+                            EntryDecl::Inline(handler.param.as_ref().map(|p| p.ty.clone()));
                     }
                     // Also check named entry function's parameter
                     if let Some(fun_name) = &ee.fun_name {
                         info.entry = EntryDecl::Named(fun_name.clone());
-                        if let Some(fi) = self.functions.get(fun_name) {
-                            if let Some((_, ty)) = fi.params.first() {
-                                info.entry_param_type = Some(ty.clone());
-                            }
+                        if let Some(fi) = self.functions.get(fun_name)
+                            && let Some((_, ty)) = fi.params.first()
+                        {
+                            info.entry_param_type = Some(ty.clone());
                         }
                     }
                 }
@@ -433,7 +459,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 StateBodyItem::OnEventGotoState(on) => {
                     for event in &on.events {
-                        info.handlers.push((event.clone(), HandlerKind::Goto(on.target.clone())));
+                        info.handlers
+                            .push((event.clone(), HandlerKind::Goto(on.target.clone())));
                     }
                 }
             }
@@ -448,7 +475,10 @@ impl<'a> TypeChecker<'a> {
                     entry_count += 1;
                     if entry_count > 1 {
                         self.err(
-                            format!("duplicate entry handler in state '{}' of machine '{machine}'", state.name),
+                            format!(
+                                "duplicate entry handler in state '{}' of machine '{machine}'",
+                                state.name
+                            ),
                             state.span,
                         );
                     }
@@ -457,7 +487,10 @@ impl<'a> TypeChecker<'a> {
                     exit_count += 1;
                     if exit_count > 1 {
                         self.err(
-                            format!("duplicate exit handler in state '{}' of machine '{machine}'", state.name),
+                            format!(
+                                "duplicate exit handler in state '{}' of machine '{machine}'",
+                                state.name
+                            ),
                             state.span,
                         );
                     }
@@ -507,7 +540,10 @@ impl<'a> TypeChecker<'a> {
         let mut seen = HashSet::new();
         for (name, _) in &params {
             if !seen.insert(name.clone()) {
-                self.err(format!("duplicate parameter name '{name}' in function '{}'", f.name), f.span);
+                self.err(
+                    format!("duplicate parameter name '{name}' in function '{}'", f.name),
+                    f.span,
+                );
             }
         }
 
@@ -521,20 +557,30 @@ impl<'a> TypeChecker<'a> {
         };
         if self.functions.contains_key(&key) {
             if let Some(m) = machine {
-                self.err(format!("duplicate function '{}' in machine '{m}'", f.name), f.span);
+                self.err(
+                    format!("duplicate function '{}' in machine '{m}'", f.name),
+                    f.span,
+                );
             } else {
                 self.err(format!("duplicate function '{}'", f.name), f.span);
             }
         }
 
         // Insert with qualified key for duplicate checking
-        self.functions.insert(key, FunctionInfo {
-            params: params.clone(),
-            ret_type: ret_type.clone(),
-            is_foreign: f.is_foreign,
-            can_send: false, can_raise: false, can_change_state: false,
-            can_create: false, can_receive: false, is_nondeterministic: false,
-        });
+        self.functions.insert(
+            key,
+            FunctionInfo {
+                params: params.clone(),
+                ret_type: ret_type.clone(),
+                is_foreign: f.is_foreign,
+                can_send: false,
+                can_raise: false,
+                can_change_state: false,
+                can_create: false,
+                can_receive: false,
+                is_nondeterministic: false,
+            },
+        );
         // Also insert with simple name for lookup
         self.functions.insert(
             f.name.clone(),
@@ -570,9 +616,14 @@ impl<'a> TypeChecker<'a> {
                 Box::new(self.resolve_type(k)),
                 Box::new(self.resolve_type(v)),
             ),
-            PType::Tuple(ts) => PResolvedType::Tuple(ts.iter().map(|t| self.resolve_type(t)).collect()),
+            PType::Tuple(ts) => {
+                PResolvedType::Tuple(ts.iter().map(|t| self.resolve_type(t)).collect())
+            }
             PType::NamedTuple(fields) => PResolvedType::NamedTuple(
-                fields.iter().map(|(n, t)| (n.clone(), self.resolve_type(t))).collect(),
+                fields
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.resolve_type(t)))
+                    .collect(),
             ),
             PType::Named(name) => {
                 if let Some(resolved) = self.typedefs.get(name) {
@@ -605,7 +656,10 @@ impl<'a> TypeChecker<'a> {
             let mut seen = HashSet::new();
             for (name, _) in fields {
                 if !seen.insert(name.clone()) {
-                    self.err(format!("duplicate field name '{name}' in named tuple"), span);
+                    self.err(
+                        format!("duplicate field name '{name}' in named tuple"),
+                        span,
+                    );
                 }
             }
         }
@@ -623,11 +677,11 @@ impl<'a> TypeChecker<'a> {
                     )));
                     break;
                 }
-                if let Some(PResolvedType::TypeDef(_, inner)) = self.typedefs.get(&current) {
-                    if let PResolvedType::TypeDef(next, _) = inner.as_ref() {
-                        current = next.clone();
-                        continue;
-                    }
+                if let Some(PResolvedType::TypeDef(_, inner)) = self.typedefs.get(&current)
+                    && let PResolvedType::TypeDef(next, _) = inner.as_ref()
+                {
+                    current = next.clone();
+                    continue;
                 }
                 break;
             }
@@ -644,7 +698,8 @@ impl<'a> TypeChecker<'a> {
             let machine = self.machines.get(mname).unwrap().clone();
             for (state_name, handler) in &machine.state_handlers {
                 for (event, _) in &handler.handlers {
-                    if event != "null" && event != "halt"
+                    if event != "null"
+                        && event != "halt"
                         && !self.events.contains_key(event)
                         && !self.event_sets.contains_key(event)
                     {
@@ -654,14 +709,20 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 for event in &handler.deferred {
-                    if event != "halt" && !self.events.contains_key(event) && !self.event_sets.contains_key(event) {
+                    if event != "halt"
+                        && !self.events.contains_key(event)
+                        && !self.event_sets.contains_key(event)
+                    {
                         self.errors.push(CompileError::new(format!(
                             "unknown event '{event}' in defer of state '{state_name}' in machine '{mname}'"
                         )));
                     }
                 }
                 for event in &handler.ignored {
-                    if event != "halt" && !self.events.contains_key(event) && !self.event_sets.contains_key(event) {
+                    if event != "halt"
+                        && !self.events.contains_key(event)
+                        && !self.event_sets.contains_key(event)
+                    {
                         self.errors.push(CompileError::new(format!(
                             "unknown event '{event}' in ignore of state '{state_name}' in machine '{mname}'"
                         )));
@@ -684,18 +745,22 @@ impl<'a> TypeChecker<'a> {
         // Validate goto targets exist
         for (state_name, handler) in &machine.state_handlers {
             for (event, kind) in &handler.handlers {
-                if let HandlerKind::Goto(target) = kind {
-                    if !machine.states.contains(target) {
-                        self.errors.push(CompileError::new(format!(
+                if let HandlerKind::Goto(target) = kind
+                    && !machine.states.contains(target)
+                {
+                    self.errors.push(CompileError::new(format!(
                             "state '{target}' referenced in transition from '{state_name}' on event '{event}' does not exist in machine '{name}'"
                         )));
-                    }
                 }
             }
 
             // Validate events exist
             for (event, _) in &handler.handlers {
-                if event != "null" && event != "halt" && !self.events.contains_key(event) && !self.event_sets.contains_key(event) {
+                if event != "null"
+                    && event != "halt"
+                    && !self.events.contains_key(event)
+                    && !self.event_sets.contains_key(event)
+                {
                     // Could be a valid event not yet seen; skip for now
                 }
             }
@@ -739,13 +804,11 @@ impl<'a> TypeChecker<'a> {
                     self.check_function_body(body, &ctx, &mut locals);
 
                     // Return path analysis
-                    if f.ret_type.is_some() {
-                        if !self.all_paths_return(&body.stmts) {
-                            self.err(
-                                format!("not all code paths return a value in function '{}'", f.name),
-                                f.span,
-                            );
-                        }
+                    if f.ret_type.is_some() && !self.all_paths_return(&body.stmts) {
+                        self.err(
+                            format!("not all code paths return a value in function '{}'", f.name),
+                            f.span,
+                        );
                     }
                 }
             }
@@ -776,13 +839,14 @@ impl<'a> TypeChecker<'a> {
                 self.check_function_body(body, &ctx, &mut locals);
 
                 // Return path analysis
-                if f.ret_type.is_some() {
-                    if !self.all_paths_return(&body.stmts) {
-                        self.err(
-                            format!("not all code paths return a value in function '{}::{}'", m.name, f.name),
-                            f.span,
-                        );
-                    }
+                if f.ret_type.is_some() && !self.all_paths_return(&body.stmts) {
+                    self.err(
+                        format!(
+                            "not all code paths return a value in function '{}::{}'",
+                            m.name, f.name
+                        ),
+                        f.span,
+                    );
                 }
             }
         }
@@ -794,9 +858,14 @@ impl<'a> TypeChecker<'a> {
                     StateBodyItem::Entry(ee) => {
                         if let Some(fun_name) = &ee.fun_name {
                             // Named entry function — validate it exists and has right signature
-                            if !machine.functions.contains(fun_name) && !self.functions.contains_key(fun_name) {
+                            if !machine.functions.contains(fun_name)
+                                && !self.functions.contains_key(fun_name)
+                            {
                                 self.err(
-                                    format!("entry function '{fun_name}' not found in machine '{}'", m.name),
+                                    format!(
+                                        "entry function '{fun_name}' not found in machine '{}'",
+                                        m.name
+                                    ),
                                     ee.span,
                                 );
                             }
@@ -804,41 +873,44 @@ impl<'a> TypeChecker<'a> {
                             // the state actually receives a matching payload.
                             // For start states: check machine constructor payload.
                             // For non-start states: check event payloads of transitions.
-                            if let Some(fi) = self.functions.get(fun_name) {
-                                if !fi.params.is_empty() {
-                                    // Find the state this entry belongs to
-                                    let state_name = state.name.clone();
-                                    let is_start = state.is_start;
-                                    if is_start {
-                                        // Start state: check if machine is created with payload
-                                        let machine_payload = machine.entry_payload.clone();
-                                        if machine_payload.is_none() {
-                                            self.err(
+                            if let Some(fi) = self.functions.get(fun_name)
+                                && !fi.params.is_empty()
+                            {
+                                // Find the state this entry belongs to
+                                let state_name = state.name.clone();
+                                let is_start = state.is_start;
+                                if is_start {
+                                    // Start state: check if machine is created with payload
+                                    let machine_payload = machine.entry_payload.clone();
+                                    if machine_payload.is_none() {
+                                        self.err(
                                                 format!("entry function '{fun_name}' expects parameter but machine '{}' is not created with a payload", m.name),
                                                 ee.span,
                                             );
-                                        }
-                                    } else {
-                                        // Non-start state: check if any transition to this state carries a payload
-                                        let has_payload_transition = machine.state_handlers.values().any(|sh| {
+                                    }
+                                } else {
+                                    // Non-start state: check if any transition to this state carries a payload
+                                    let has_payload_transition =
+                                        machine.state_handlers.values().any(|sh| {
                                             sh.handlers.iter().any(|(event, kind)| {
-                                                if let HandlerKind::Goto(target) = kind {
-                                                    if target == &state_name {
-                                                        // Check if the event has a payload
-                                                        return self.events.get(event)
-                                                            .and_then(|e| e.payload.as_ref())
-                                                            .is_some();
-                                                    }
+                                                if let HandlerKind::Goto(target) = kind
+                                                    && target == &state_name
+                                                {
+                                                    // Check if the event has a payload
+                                                    return self
+                                                        .events
+                                                        .get(event)
+                                                        .and_then(|e| e.payload.as_ref())
+                                                        .is_some();
                                                 }
                                                 false
                                             })
                                         });
-                                        if !has_payload_transition {
-                                            self.err(
+                                    if !has_payload_transition {
+                                        self.err(
                                                 format!("entry function '{fun_name}' expects parameter but no transitions to state '{state_name}' carry payloads"),
                                                 ee.span,
                                             );
-                                        }
                                     }
                                 }
                             }
@@ -863,20 +935,25 @@ impl<'a> TypeChecker<'a> {
                     }
                     StateBodyItem::Exit(ee) => {
                         if let Some(fun_name) = &ee.fun_name {
-                            if !machine.functions.contains(fun_name) && !self.functions.contains_key(fun_name) {
+                            if !machine.functions.contains(fun_name)
+                                && !self.functions.contains_key(fun_name)
+                            {
                                 self.err(
-                                    format!("exit function '{fun_name}' not found in machine '{}'", m.name),
+                                    format!(
+                                        "exit function '{fun_name}' not found in machine '{}'",
+                                        m.name
+                                    ),
                                     ee.span,
                                 );
                             }
                             // Exit functions must have 0 parameters
-                            if let Some(fi) = self.functions.get(fun_name) {
-                                if !fi.params.is_empty() {
-                                    self.err(
-                                        format!("exit function '{fun_name}' must have no parameters"),
-                                        ee.span,
-                                    );
-                                }
+                            if let Some(fi) = self.functions.get(fun_name)
+                                && !fi.params.is_empty()
+                            {
+                                self.err(
+                                    format!("exit function '{fun_name}' must have no parameters"),
+                                    ee.span,
+                                );
                             }
                         }
                         if let Some(handler) = &ee.anon_handler {
@@ -900,13 +977,17 @@ impl<'a> TypeChecker<'a> {
                     StateBodyItem::OnEventDoAction(on) => {
                         // null is a valid event for default handler
 
-                        if let Some(fun_name) = &on.fun_name {
-                            if !machine.functions.contains(fun_name) && !self.functions.contains_key(fun_name) {
-                                self.err(
-                                    format!("handler function '{fun_name}' not found in machine '{}'", m.name),
-                                    on.span,
-                                );
-                            }
+                        if let Some(fun_name) = &on.fun_name
+                            && !machine.functions.contains(fun_name)
+                            && !self.functions.contains_key(fun_name)
+                        {
+                            self.err(
+                                format!(
+                                    "handler function '{fun_name}' not found in machine '{}'",
+                                    m.name
+                                ),
+                                on.span,
+                            );
                         }
                         if let Some(handler) = &on.anon_handler {
                             let ctx = FnContext {
@@ -933,13 +1014,17 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        if let Some(fun_name) = &on.with_fun_name {
-                            if !machine.functions.contains(fun_name) && !self.functions.contains_key(fun_name) {
-                                self.err(
-                                    format!("transition function '{fun_name}' not found in machine '{}'", m.name),
-                                    on.span,
-                                );
-                            }
+                        if let Some(fun_name) = &on.with_fun_name
+                            && !machine.functions.contains(fun_name)
+                            && !self.functions.contains_key(fun_name)
+                        {
+                            self.err(
+                                format!(
+                                    "transition function '{fun_name}' not found in machine '{}'",
+                                    m.name
+                                ),
+                                on.span,
+                            );
                         }
                         if let Some(handler) = &on.with_anon_handler {
                             let ctx = FnContext {
@@ -998,18 +1083,32 @@ impl<'a> TypeChecker<'a> {
                     self.check_stmt(s, ctx, locals);
                 }
             }
-            Stmt::Assert { expr, message, span } => {
+            Stmt::Assert {
+                expr,
+                message,
+                span,
+            } => {
                 let ty = self.infer_expr_type(expr, ctx, locals);
-                if ty != PResolvedType::Bool && ty != PResolvedType::Any && ty != PResolvedType::Void {
+                if ty != PResolvedType::Bool
+                    && ty != PResolvedType::Any
+                    && ty != PResolvedType::Void
+                {
                     self.err("assert condition must be bool", *span);
                 }
                 if let Some(msg) = message {
                     self.infer_expr_type(msg, ctx, locals);
                 }
             }
-            Stmt::Assume { expr, message, span } => {
+            Stmt::Assume {
+                expr,
+                message,
+                span,
+            } => {
                 let ty = self.infer_expr_type(expr, ctx, locals);
-                if ty != PResolvedType::Bool && ty != PResolvedType::Any && ty != PResolvedType::Void {
+                if ty != PResolvedType::Bool
+                    && ty != PResolvedType::Any
+                    && ty != PResolvedType::Void
+                {
                     self.err("assume condition must be bool", *span);
                 }
                 if let Some(msg) = message {
@@ -1025,13 +1124,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 if let Some(val) = value {
                     let val_ty = self.infer_expr_type(val, ctx, locals);
-                    if let Some(ret_ty) = &ctx.ret_type {
-                        if !ret_ty.is_assignable_from(&val_ty) && val_ty != PResolvedType::Void {
-                            self.err(
-                                format!("return type mismatch: expected {ret_ty}, got {val_ty}"),
-                                *span,
-                            );
-                        }
+                    if let Some(ret_ty) = &ctx.ret_type
+                        && !ret_ty.is_assignable_from(&val_ty)
+                        && val_ty != PResolvedType::Void
+                    {
+                        self.err(
+                            format!("return type mismatch: expected {ret_ty}, got {val_ty}"),
+                            *span,
+                        );
                     }
                 } else if ctx.ret_type.is_some() {
                     // Return without value in non-void function
@@ -1048,7 +1148,11 @@ impl<'a> TypeChecker<'a> {
                     self.err("continue statement outside of loop", *span);
                 }
             }
-            Stmt::Assign { lvalue, rvalue, span } => {
+            Stmt::Assign {
+                lvalue,
+                rvalue,
+                span,
+            } => {
                 // Check for set indexed assignment (not allowed)
                 if let LValue::Index(base, _, _) = lvalue {
                     let base_ty = self.infer_lvalue_type(base, ctx, locals);
@@ -1059,49 +1163,53 @@ impl<'a> TypeChecker<'a> {
                 let lhs_ty = self.infer_lvalue_type(lvalue, ctx, locals);
                 let rhs_ty = self.infer_expr_type(rvalue, ctx, locals);
                 // Check for function-returning-nothing used in assignment
-                if rhs_ty == PResolvedType::Void {
-                    if let Expr::FunCall(name, _, _) = rvalue {
-                        if let Some(fi) = self.functions.get(name) {
-                            if fi.ret_type.is_none() {
-                                self.err(
-                                    format!("function '{name}' does not return a value"),
-                                    *span,
-                                );
-                            }
-                        }
-                    }
+                if rhs_ty == PResolvedType::Void
+                    && let Expr::FunCall(name, _, _) = rvalue
+                    && let Some(fi) = self.functions.get(name)
+                    && fi.ret_type.is_none()
+                {
+                    self.err(format!("function '{name}' does not return a value"), *span);
                 }
                 if lhs_ty != PResolvedType::Void
                     && rhs_ty != PResolvedType::Void
                     && lhs_ty != PResolvedType::Any
                     && rhs_ty != PResolvedType::Any
+                    && !lhs_ty.is_assignable_from(&rhs_ty)
                 {
-                    if !lhs_ty.is_assignable_from(&rhs_ty) {
-                        self.err(
-                            format!("type mismatch in assignment: cannot assign {rhs_ty} to {lhs_ty}"),
-                            *span,
-                        );
-                    }
+                    self.err(
+                        format!("type mismatch in assignment: cannot assign {rhs_ty} to {lhs_ty}"),
+                        *span,
+                    );
                 }
             }
-            Stmt::Insert { lvalue, index, value, span } => {
+            Stmt::Insert {
+                lvalue,
+                index,
+                value,
+                span,
+            } => {
                 let lhs_ty = self.infer_lvalue_type(lvalue, ctx, locals);
                 self.infer_expr_type(index, ctx, locals);
                 self.infer_expr_type(value, ctx, locals);
                 let _ = (lhs_ty, span); // Type checking for insert is complex, deferred
             }
-            Stmt::AddToSet { lvalue, value, span } => {
+            Stmt::AddToSet {
+                lvalue,
+                value,
+                span,
+            } => {
                 let lhs_ty = self.infer_lvalue_type(lvalue, ctx, locals);
                 let val_ty = self.infer_expr_type(value, ctx, locals);
                 // Check: for set[T], value must be assignable to T
-                if let PResolvedType::Set(elem_ty) = lhs_ty.canonicalize() {
-                    if val_ty != PResolvedType::Any && val_ty != PResolvedType::Void
-                        && !elem_ty.is_assignable_from(&val_ty)
-                    {
-                        self.err(format!(
-                            "type mismatch: cannot add {val_ty} to set[{elem_ty}]"
-                        ), *span);
-                    }
+                if let PResolvedType::Set(elem_ty) = lhs_ty.canonicalize()
+                    && val_ty != PResolvedType::Any
+                    && val_ty != PResolvedType::Void
+                    && !elem_ty.is_assignable_from(&val_ty)
+                {
+                    self.err(
+                        format!("type mismatch: cannot add {val_ty} to set[{elem_ty}]"),
+                        *span,
+                    );
                 }
             }
             Stmt::Remove { lvalue, key, .. } => {
@@ -1110,7 +1218,10 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::While { cond, body, .. } => {
                 let cond_ty = self.infer_expr_type(cond, ctx, locals);
-                if cond_ty != PResolvedType::Bool && cond_ty != PResolvedType::Any && cond_ty != PResolvedType::Void {
+                if cond_ty != PResolvedType::Bool
+                    && cond_ty != PResolvedType::Any
+                    && cond_ty != PResolvedType::Void
+                {
                     // Soft check — while condition should be bool
                 }
                 let loop_ctx = FnContext {
@@ -1128,7 +1239,13 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.check_stmt(body, &loop_ctx, locals);
             }
-            Stmt::Foreach { item, collection, body, span, .. } => {
+            Stmt::Foreach {
+                item,
+                collection,
+                body,
+                span,
+                ..
+            } => {
                 let col_ty = self.infer_expr_type(collection, ctx, locals);
                 // Infer iterator type from collection element type
                 let elem_ty = match col_ty.canonicalize() {
@@ -1137,28 +1254,39 @@ impl<'a> TypeChecker<'a> {
                     PResolvedType::Map(key, _) => *key,
                     PResolvedType::Any => PResolvedType::Any,
                     other => {
-                        self.err(format!("foreach requires a collection (seq, set, or map), got {other}"), *span);
+                        self.err(
+                            format!(
+                                "foreach requires a collection (seq, set, or map), got {other}"
+                            ),
+                            *span,
+                        );
                         PResolvedType::Any
                     }
                 };
                 // Iterator variable must be already declared
                 if !locals.contains_key(item) {
                     // Check if it's a machine field
-                    let is_field = ctx.machine.as_ref().and_then(|m| self.machines.get(m))
-                        .map_or(false, |mi| mi.fields.iter().any(|(n, _)| n == item));
+                    let is_field = ctx
+                        .machine
+                        .as_ref()
+                        .and_then(|m| self.machines.get(m))
+                        .is_some_and(|mi| mi.fields.iter().any(|(n, _)| n == item));
                     if !is_field {
-                        self.err(format!("undeclared foreach iterator variable '{item}'"), *span);
+                        self.err(
+                            format!("undeclared foreach iterator variable '{item}'"),
+                            *span,
+                        );
                     }
                 }
                 // Check if iterator variable type matches collection element type
-                if let Some(declared_ty) = locals.get(item) {
-                    if *declared_ty != PResolvedType::Any && elem_ty != PResolvedType::Any
-                        && !declared_ty.is_assignable_from(&elem_ty)
-                    {
-                        self.err(format!(
+                if let Some(declared_ty) = locals.get(item)
+                    && *declared_ty != PResolvedType::Any
+                    && elem_ty != PResolvedType::Any
+                    && !declared_ty.is_assignable_from(&elem_ty)
+                {
+                    self.err(format!(
                             "foreach iterator '{item}' declared as {declared_ty} but collection has element type {elem_ty}"
                         ), *span);
-                    }
                 }
                 locals.insert(item.clone(), elem_ty);
                 let loop_ctx = FnContext {
@@ -1173,14 +1301,23 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.check_stmt(body, &loop_ctx, locals);
             }
-            Stmt::If { cond, then_branch, else_branch, .. } => {
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 self.infer_expr_type(cond, ctx, locals);
                 self.check_stmt(then_branch, ctx, locals);
                 if let Some(eb) = else_branch {
                     self.check_stmt(eb, ctx, locals);
                 }
             }
-            Stmt::CtorStmt { interface, args, span } => {
+            Stmt::CtorStmt {
+                interface,
+                args,
+                span,
+            } => {
                 if ctx.is_spec {
                     self.err_in_spec(ctx, "create machines", *span);
                 }
@@ -1189,41 +1326,59 @@ impl<'a> TypeChecker<'a> {
                     arg_types.push(self.infer_expr_type(arg, ctx, locals));
                 }
                 // Check interface exists
-                if !self.interfaces.contains_key(interface) && !self.machines.contains_key(interface) {
+                if !self.interfaces.contains_key(interface)
+                    && !self.machines.contains_key(interface)
+                {
                     self.err(format!("unknown machine/interface '{interface}'"), *span);
                     return; // as in P, no payload check against a missing declaration
                 }
                 // Cannot create spec machines
-                if let Some(m) = self.machines.get(interface) {
-                    if m.is_spec {
-                        self.err(format!("cannot create spec machine '{interface}'"), *span);
-                    }
+                if let Some(m) = self.machines.get(interface)
+                    && m.is_spec
+                {
+                    self.err(format!("cannot create spec machine '{interface}'"), *span);
                 }
                 // Check payload matches machine entry parameter
                 let expected_payload = self.interfaces.get(interface).and_then(|p| p.clone());
                 match (&expected_payload, arg_types.len()) {
                     (Some(expected), 0) => {
-                        self.err(format!("machine '{interface}' requires a payload of type {expected}"), *span);
+                        self.err(
+                            format!("machine '{interface}' requires a payload of type {expected}"),
+                            *span,
+                        );
                     }
                     (None, n) if n > 0 => {
-                        self.err(format!("machine '{interface}' does not accept a payload"), *span);
+                        self.err(
+                            format!("machine '{interface}' does not accept a payload"),
+                            *span,
+                        );
                     }
                     (Some(expected), _) => {
-                        let actual = if arg_types.len() == 1 { arg_types[0].clone() } else { PResolvedType::Tuple(arg_types) };
-                        if actual != PResolvedType::Any && actual != PResolvedType::Void
+                        let actual = if arg_types.len() == 1 {
+                            arg_types[0].clone()
+                        } else {
+                            PResolvedType::Tuple(arg_types)
+                        };
+                        if actual != PResolvedType::Any
+                            && actual != PResolvedType::Void
                             && !expected.is_assignable_from(&actual)
                         {
-                            self.err(format!(
-                                "machine '{interface}' expects payload {expected}, got {actual}"
-                            ), *span);
+                            self.err(
+                                format!(
+                                    "machine '{interface}' expects payload {expected}, got {actual}"
+                                ),
+                                *span,
+                            );
                         }
                     }
                     _ => {}
                 }
             }
             Stmt::FunCall { name, args, span } => {
-                let arg_types: Vec<PResolvedType> =
-                    args.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
+                let arg_types: Vec<PResolvedType> = args
+                    .iter()
+                    .map(|arg| self.infer_expr_type(arg, ctx, locals))
+                    .collect();
                 if !self.functions.contains_key(name) && !self.enum_elements.contains_key(name) {
                     self.err(format!("undefined function '{name}'"), *span);
                 } else if let Some(params) = self.callee_params(name, ctx.machine.as_deref()) {
@@ -1236,7 +1391,9 @@ impl<'a> TypeChecker<'a> {
                 }
                 let _ev_ty = self.infer_expr_type(event, ctx, locals);
                 // Check for raising null event
-                if matches!(event, Expr::NullLit(_)) || matches!(event, Expr::Iden(n, _) if n == "null") {
+                if matches!(event, Expr::NullLit(_))
+                    || matches!(event, Expr::Iden(n, _) if n == "null")
+                {
                     self.err("cannot raise the null event", *span);
                 }
                 // Check payload matches event declaration
@@ -1248,12 +1405,20 @@ impl<'a> TypeChecker<'a> {
                     let ev_payload = self.events.get(name).and_then(|e| e.payload.clone());
                     if let Some(expected) = ev_payload {
                         if arg_types.is_empty() {
-                            self.err(format!(
-                                "event '{name}' requires a payload but raise provides none"
-                            ), *span);
+                            self.err(
+                                format!(
+                                    "event '{name}' requires a payload but raise provides none"
+                                ),
+                                *span,
+                            );
                         } else {
-                            let actual = if arg_types.len() == 1 { arg_types[0].clone() } else { PResolvedType::Tuple(arg_types) };
-                            if actual != PResolvedType::Any && !expected.is_assignable_from(&actual) {
+                            let actual = if arg_types.len() == 1 {
+                                arg_types[0].clone()
+                            } else {
+                                PResolvedType::Tuple(arg_types)
+                            };
+                            if actual != PResolvedType::Any && !expected.is_assignable_from(&actual)
+                            {
                                 self.err(format!(
                                     "raise event '{name}' payload type mismatch: expected {expected}, got {actual}"
                                 ), *span);
@@ -1262,12 +1427,19 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            Stmt::Send { target, event, args, span } => {
+            Stmt::Send {
+                target,
+                event,
+                args,
+                span,
+            } => {
                 if ctx.is_spec {
                     self.err_in_spec(ctx, "send events", *span);
                 }
                 // Check for sending null event
-                if matches!(event, Expr::NullLit(_)) || matches!(event, Expr::Iden(n, _) if n == "null") {
+                if matches!(event, Expr::NullLit(_))
+                    || matches!(event, Expr::Iden(n, _) if n == "null")
+                {
                     self.err("cannot send the null event", *span);
                 }
                 self.infer_expr_type(target, ctx, locals);
@@ -1283,14 +1455,28 @@ impl<'a> TypeChecker<'a> {
                     if ev_exists {
                         match (&ev_payload, send_arg_types.len()) {
                             (Some(_expected), 0) => {
-                                self.err(format!("event '{name}' requires a payload but send provides none"), *span);
+                                self.err(
+                                    format!(
+                                        "event '{name}' requires a payload but send provides none"
+                                    ),
+                                    *span,
+                                );
                             }
                             (None, n) if n > 0 => {
-                                self.err(format!("event '{name}' has no payload but send provides one"), *span);
+                                self.err(
+                                    format!("event '{name}' has no payload but send provides one"),
+                                    *span,
+                                );
                             }
                             (Some(expected), _) => {
-                                let actual = if send_arg_types.len() == 1 { send_arg_types[0].clone() } else { PResolvedType::Tuple(send_arg_types) };
-                                if actual != PResolvedType::Any && !expected.is_assignable_from(&actual) {
+                                let actual = if send_arg_types.len() == 1 {
+                                    send_arg_types[0].clone()
+                                } else {
+                                    PResolvedType::Tuple(send_arg_types)
+                                };
+                                if actual != PResolvedType::Any
+                                    && !expected.is_assignable_from(&actual)
+                                {
                                     self.err(format!(
                                         "send event '{name}' payload type mismatch: expected {expected}, got {actual}"
                                     ), *span);
@@ -1310,31 +1496,37 @@ impl<'a> TypeChecker<'a> {
                     self.infer_expr_type(arg, ctx, locals);
                 }
             }
-            Stmt::Goto { state, payload, span } => {
+            Stmt::Goto {
+                state,
+                payload,
+                span,
+            } => {
                 if ctx.is_exit {
                     self.err("cannot use goto in exit handler", *span);
                 }
                 // As in P: a missing state is reported before the payload's own
                 // errors, a payload that does not fit the state's entry after them.
                 let mut entry = None;
-                if let Some(machine_name) = &ctx.machine {
-                    if let Some(machine) = self.machines.get(machine_name) {
-                        if machine.states.contains(state) {
-                            entry = machine.state_handlers.get(state).map(|sh| sh.entry.clone());
-                        } else {
-                            self.err(
-                                format!("undefined state '{state}' in machine '{machine_name}'"),
-                                *span,
-                            );
-                        }
+                if let Some(machine_name) = &ctx.machine
+                    && let Some(machine) = self.machines.get(machine_name)
+                {
+                    if machine.states.contains(state) {
+                        entry = machine.state_handlers.get(state).map(|sh| sh.entry.clone());
+                    } else {
+                        self.err(
+                            format!("undefined state '{state}' in machine '{machine_name}'"),
+                            *span,
+                        );
                     }
                 }
-                let payload_types: Vec<PResolvedType> =
-                    payload.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
-                if let (Some(machine_name), Some(entry)) = (&ctx.machine, entry) {
-                    if let Some(params) = self.entry_param_types(machine_name, &entry) {
-                        self.check_goto_payload(state, params.first(), &payload_types, *span);
-                    }
+                let payload_types: Vec<PResolvedType> = payload
+                    .iter()
+                    .map(|arg| self.infer_expr_type(arg, ctx, locals))
+                    .collect();
+                if let (Some(machine_name), Some(entry)) = (&ctx.machine, entry)
+                    && let Some(params) = self.entry_param_types(machine_name, &entry)
+                {
+                    self.check_goto_payload(state, params.first(), &payload_types, *span);
                 }
             }
             Stmt::Receive { cases, span } => {
@@ -1344,7 +1536,10 @@ impl<'a> TypeChecker<'a> {
                 for case in cases {
                     for event in &case.events {
                         if !self.events.contains_key(event) {
-                            self.err(format!("unknown event '{event}' in receive case"), case.span);
+                            self.err(
+                                format!("unknown event '{event}' in receive case"),
+                                case.span,
+                            );
                         }
                     }
                     if let Some(param) = &case.handler.param {
@@ -1367,12 +1562,21 @@ impl<'a> TypeChecker<'a> {
     /// as in P: the machine's own method, else the global function. Types are
     /// resolved now, when typedefs declared later or in another file are known.
     /// Any other function Party accepts by name keeps its registered signature.
-    fn callee_params(&self, name: &str, machine: Option<&str>) -> Option<Vec<(String, PResolvedType)>> {
+    fn callee_params(
+        &self,
+        name: &str,
+        machine: Option<&str>,
+    ) -> Option<Vec<(String, PResolvedType)>> {
         let decl = machine
             .and_then(|m| self.machine_funs_ast.get(&format!("{m}::{name}")))
             .or_else(|| self.global_funs_ast.get(name));
         match decl {
-            Some(f) => Some(f.params.iter().map(|p| (p.name.clone(), self.resolve_type(&p.ty))).collect()),
+            Some(f) => Some(
+                f.params
+                    .iter()
+                    .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                    .collect(),
+            ),
             None => self.functions.get(name).map(|fi| fi.params.clone()),
         }
     }
@@ -1381,7 +1585,9 @@ impl<'a> TypeChecker<'a> {
     /// it names an unknown function, which is reported elsewhere.
     fn entry_param_types(&self, machine: &str, entry: &EntryDecl) -> Option<Vec<PResolvedType>> {
         match entry {
-            EntryDecl::Inline(param) => Some(param.iter().map(|ty| self.resolve_type(ty)).collect()),
+            EntryDecl::Inline(param) => {
+                Some(param.iter().map(|ty| self.resolve_type(ty)).collect())
+            }
             EntryDecl::Named(fun) => self
                 .callee_params(fun, Some(machine))
                 .map(|params| params.into_iter().map(|(_, ty)| ty).collect()),
@@ -1398,7 +1604,11 @@ impl<'a> TypeChecker<'a> {
     ) {
         if params.len() != arg_types.len() {
             self.err(
-                format!("function '{name}' expects {} arguments, got {}", params.len(), arg_types.len()),
+                format!(
+                    "function '{name}' expects {} arguments, got {}",
+                    params.len(),
+                    arg_types.len()
+                ),
                 span,
             );
             return;
@@ -1425,10 +1635,16 @@ impl<'a> TypeChecker<'a> {
         match (expected, payload_types) {
             (None, []) => {}
             (None, _) => {
-                self.err(format!("goto '{state}' provides a payload but the state's entry takes none"), span);
+                self.err(
+                    format!("goto '{state}' provides a payload but the state's entry takes none"),
+                    span,
+                );
             }
             (Some(expected), []) => {
-                self.err(format!("goto '{state}' requires payload of type {expected}"), span);
+                self.err(
+                    format!("goto '{state}' requires payload of type {expected}"),
+                    span,
+                );
             }
             (Some(expected), [actual]) => {
                 if can_check_argument(expected, actual) && !expected.is_assignable_from(actual) {
@@ -1437,7 +1653,10 @@ impl<'a> TypeChecker<'a> {
             }
             (Some(expected), values) => {
                 self.err(
-                    format!("goto '{state}' takes one payload of type {expected}, got {} values", values.len()),
+                    format!(
+                        "goto '{state}' takes one payload of type {expected}, got {} values",
+                        values.len()
+                    ),
                     span,
                 );
             }
@@ -1467,12 +1686,11 @@ impl<'a> TypeChecker<'a> {
                 if let Some(ty) = locals.get(name) {
                     return ty.clone();
                 }
-                if let Some(machine_name) = &ctx.machine {
-                    if let Some(machine) = self.machines.get(machine_name) {
-                        if let Some((_, ty)) = machine.fields.iter().find(|(n, _)| n == name) {
-                            return ty.clone();
-                        }
-                    }
+                if let Some(machine_name) = &ctx.machine
+                    && let Some(machine) = self.machines.get(machine_name)
+                    && let Some((_, ty)) = machine.fields.iter().find(|(n, _)| n == name)
+                {
+                    return ty.clone();
                 }
                 if let Some(enum_name) = self.enum_elements.get(name) {
                     return PResolvedType::Enum(enum_name.clone());
@@ -1502,7 +1720,10 @@ impl<'a> TypeChecker<'a> {
             }
 
             Expr::UnnamedTuple(fields, _) => {
-                let types: Vec<_> = fields.iter().map(|f| self.infer_expr_type(f, ctx, locals)).collect();
+                let types: Vec<_> = fields
+                    .iter()
+                    .map(|f| self.infer_expr_type(f, ctx, locals))
+                    .collect();
                 PResolvedType::Tuple(types)
             }
             Expr::NamedTuple(fields, span) => {
@@ -1510,7 +1731,10 @@ impl<'a> TypeChecker<'a> {
                 let mut seen = HashSet::new();
                 for (name, _) in fields {
                     if !seen.insert(name.clone()) {
-                        self.err(format!("duplicate field name '{name}' in named tuple expression"), *span);
+                        self.err(
+                            format!("duplicate field name '{name}' in named tuple expression"),
+                            *span,
+                        );
                     }
                 }
                 let types: Vec<_> = fields
@@ -1533,7 +1757,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     PResolvedType::Any => PResolvedType::Any,
                     _ => {
-                        self.err(format!("cannot access field '{field}' on type {base_ty}"), *span);
+                        self.err(
+                            format!("cannot access field '{field}' on type {base_ty}"),
+                            *span,
+                        );
                         PResolvedType::Any
                     }
                 }
@@ -1552,7 +1779,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     PResolvedType::Any => PResolvedType::Any,
                     _ => {
-                        self.err(format!("cannot access index {idx} on type {base_ty}"), *span);
+                        self.err(
+                            format!("cannot access index {idx} on type {base_ty}"),
+                            *span,
+                        );
                         PResolvedType::Any
                     }
                 }
@@ -1569,10 +1799,14 @@ impl<'a> TypeChecker<'a> {
                         *elem
                     }
                     PResolvedType::Map(key, val) => {
-                        if idx_ty != PResolvedType::Any && *key != PResolvedType::Any
+                        if idx_ty != PResolvedType::Any
+                            && *key != PResolvedType::Any
                             && !key.is_assignable_from(&idx_ty)
                         {
-                            self.err(format!("map key type mismatch: expected {key}, got {idx_ty}"), *span);
+                            self.err(
+                                format!("map key type mismatch: expected {key}, got {idx_ty}"),
+                                *span,
+                            );
                         }
                         *val
                     }
@@ -1606,16 +1840,18 @@ impl<'a> TypeChecker<'a> {
                     self.err_in_spec(ctx, "create machines", *span);
                 }
                 // Cannot create spec machines
-                if let Some(m) = self.machines.get(interface) {
-                    if m.is_spec {
-                        self.err(format!("cannot create spec machine '{interface}'"), *span);
-                    }
+                if let Some(m) = self.machines.get(interface)
+                    && m.is_spec
+                {
+                    self.err(format!("cannot create spec machine '{interface}'"), *span);
                 }
                 let mut new_arg_types = Vec::new();
                 for arg in args {
                     new_arg_types.push(self.infer_expr_type(arg, ctx, locals));
                 }
-                if !self.interfaces.contains_key(interface) && !self.machines.contains_key(interface) {
+                if !self.interfaces.contains_key(interface)
+                    && !self.machines.contains_key(interface)
+                {
                     // As in P: after the arguments' own errors, and with no payload
                     // check or assignment check against a missing declaration.
                     self.err(format!("unknown machine/interface '{interface}'"), *span);
@@ -1625,15 +1861,33 @@ impl<'a> TypeChecker<'a> {
                 let expected = self.interfaces.get(interface).and_then(|p| p.clone());
                 match (&expected, new_arg_types.len()) {
                     (Some(exp), 0) => {
-                        self.err(format!("machine '{interface}' requires a payload of type {exp}"), *span);
+                        self.err(
+                            format!("machine '{interface}' requires a payload of type {exp}"),
+                            *span,
+                        );
                     }
                     (None, n) if n > 0 => {
-                        self.err(format!("machine '{interface}' does not accept a payload"), *span);
+                        self.err(
+                            format!("machine '{interface}' does not accept a payload"),
+                            *span,
+                        );
                     }
                     (Some(exp), _) => {
-                        let actual = if new_arg_types.len() == 1 { new_arg_types[0].clone() } else { PResolvedType::Tuple(new_arg_types) };
-                        if actual != PResolvedType::Any && actual != PResolvedType::Void && !exp.is_assignable_from(&actual) {
-                            self.err(format!("machine '{interface}' expects payload {exp}, got {actual}"), *span);
+                        let actual = if new_arg_types.len() == 1 {
+                            new_arg_types[0].clone()
+                        } else {
+                            PResolvedType::Tuple(new_arg_types)
+                        };
+                        if actual != PResolvedType::Any
+                            && actual != PResolvedType::Void
+                            && !exp.is_assignable_from(&actual)
+                        {
+                            self.err(
+                                format!(
+                                    "machine '{interface}' expects payload {exp}, got {actual}"
+                                ),
+                                *span,
+                            );
                         }
                     }
                     _ => {}
@@ -1643,8 +1897,10 @@ impl<'a> TypeChecker<'a> {
             }
 
             Expr::FunCall(name, args, span) => {
-                let arg_types: Vec<PResolvedType> =
-                    args.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
+                let arg_types: Vec<PResolvedType> = args
+                    .iter()
+                    .map(|arg| self.infer_expr_type(arg, ctx, locals))
+                    .collect();
                 if let Some(params) = self.callee_params(name, ctx.machine.as_deref()) {
                     self.check_call_args(name, &params, &arg_types, *span);
                 }
@@ -1692,10 +1948,16 @@ impl<'a> TypeChecker<'a> {
                 let inner_ty = self.infer_expr_type(inner, ctx, locals);
                 let target_ty = self.resolve_type(ty);
                 // Check for invalid null casts
-                if inner_ty == PResolvedType::Null {
-                    if matches!(target_ty, PResolvedType::Int | PResolvedType::Bool | PResolvedType::Float | PResolvedType::String) {
-                        self.err(format!("cannot cast null to {target_ty}"), *span);
-                    }
+                if inner_ty == PResolvedType::Null
+                    && matches!(
+                        target_ty,
+                        PResolvedType::Int
+                            | PResolvedType::Bool
+                            | PResolvedType::Float
+                            | PResolvedType::String
+                    )
+                {
+                    self.err(format!("cannot cast null to {target_ty}"), *span);
                 }
                 // Check for invalid casts between incompatible types
                 let ic = inner_ty.canonicalize();
@@ -1707,8 +1969,8 @@ impl<'a> TypeChecker<'a> {
                         // For now, flag as potential error since P requires explicit checking
                         // (TransactionType test: IC1 as IC is invalid because IC1 doesn't implement IC)
                         // Simple heuristic: if both are known interfaces, check compatibility
-                        let a_receives = self.interfaces.get(a).is_some();
-                        let b_receives = self.interfaces.get(b).is_some();
+                        let a_receives = self.interfaces.contains_key(a);
+                        let b_receives = self.interfaces.contains_key(b);
                         if a_receives && b_receives {
                             // Both are interfaces — this cast requires subtype relationship
                             // which we can't fully verify, but flag it as a warning-level issue
@@ -1723,10 +1985,13 @@ impl<'a> TypeChecker<'a> {
             Expr::Choose(arg, span) => {
                 if let Some(a) = arg {
                     // Static check: choose(literal > 10000) is an error
-                    if let Expr::IntLit(n, _) = a.as_ref() {
-                        if *n > 10000 {
-                            self.err(format!("choose argument {n} exceeds maximum of 10000"), *span);
-                        }
+                    if let Expr::IntLit(n, _) = a.as_ref()
+                        && *n > 10000
+                    {
+                        self.err(
+                            format!("choose argument {n} exceeds maximum of 10000"),
+                            *span,
+                        );
                     }
                     let ty = self.infer_expr_type(a, ctx, locals);
                     match ty.canonicalize() {
@@ -1752,14 +2017,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_binop(&mut self, op: BinOp, lt: &PResolvedType, rt: &PResolvedType, span: Span) -> PResolvedType {
+    fn check_binop(
+        &mut self,
+        op: BinOp,
+        lt: &PResolvedType,
+        rt: &PResolvedType,
+        span: Span,
+    ) -> PResolvedType {
         let lc = lt.canonicalize();
         let rc = rt.canonicalize();
 
         // Any is always compatible
         if lc == PResolvedType::Any || rc == PResolvedType::Any {
             return match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => PResolvedType::Any,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    PResolvedType::Any
+                }
                 _ => PResolvedType::Bool,
             };
         }
@@ -1770,11 +2043,16 @@ impl<'a> TypeChecker<'a> {
                     PResolvedType::Int
                 } else if lc == PResolvedType::Float && rc == PResolvedType::Float {
                     PResolvedType::Float
-                } else if op == BinOp::Add && lc == PResolvedType::String && rc == PResolvedType::String {
+                } else if op == BinOp::Add
+                    && lc == PResolvedType::String
+                    && rc == PResolvedType::String
+                {
                     PResolvedType::String
                 } else {
                     self.err(
-                        format!("arithmetic operator requires matching numeric types, got {lt} and {rt}"),
+                        format!(
+                            "arithmetic operator requires matching numeric types, got {lt} and {rt}"
+                        ),
                         span,
                     );
                     PResolvedType::Int
@@ -1794,10 +2072,7 @@ impl<'a> TypeChecker<'a> {
             BinOp::Eq | BinOp::Ne => {
                 // Types must be comparable
                 if !lt.is_assignable_from(rt) && !rt.is_assignable_from(lt) {
-                    self.err(
-                        format!("incomparable types: {lt} and {rt}"),
-                        span,
-                    );
+                    self.err(format!("incomparable types: {lt} and {rt}"), span);
                 }
                 PResolvedType::Bool
             }
@@ -1815,7 +2090,10 @@ impl<'a> TypeChecker<'a> {
                 match rc {
                     PResolvedType::Map(_, _) | PResolvedType::Seq(_) | PResolvedType::Set(_) => {}
                     _ => {
-                        self.err(format!("'in' requires collection on right side, got {rt}"), span);
+                        self.err(
+                            format!("'in' requires collection on right side, got {rt}"),
+                            span,
+                        );
                     }
                 }
                 PResolvedType::Bool
@@ -1835,12 +2113,11 @@ impl<'a> TypeChecker<'a> {
                 if let Some(ty) = locals.get(name) {
                     return ty.clone();
                 }
-                if let Some(machine_name) = &ctx.machine {
-                    if let Some(machine) = self.machines.get(machine_name) {
-                        if let Some((_, ty)) = machine.fields.iter().find(|(n, _)| n == name) {
-                            return ty.clone();
-                        }
-                    }
+                if let Some(machine_name) = &ctx.machine
+                    && let Some(machine) = self.machines.get(machine_name)
+                    && let Some((_, ty)) = machine.fields.iter().find(|(n, _)| n == name)
+                {
+                    return ty.clone();
                 }
                 // If not a local/field, check if it's an event (cannot assign to events)
                 if self.events.contains_key(name) {
@@ -1866,7 +2143,11 @@ impl<'a> TypeChecker<'a> {
                 let base_ty = self.infer_lvalue_type(base, ctx, locals);
                 match base_ty.canonicalize() {
                     PResolvedType::Tuple(fields) => {
-                        if *idx < fields.len() { fields[*idx].clone() } else { PResolvedType::Any }
+                        if *idx < fields.len() {
+                            fields[*idx].clone()
+                        } else {
+                            PResolvedType::Any
+                        }
                     }
                     _ => PResolvedType::Any,
                 }
@@ -1900,16 +2181,20 @@ impl<'a> TypeChecker<'a> {
             Stmt::Raise { .. } => true,
             Stmt::Goto { .. } => true,
             Stmt::Compound(stmts, _) => self.all_paths_return(stmts),
-            Stmt::If { then_branch, else_branch, .. } => {
-                if let Some(else_b) = else_branch {
-                    self.surely_returns(then_branch) && self.surely_returns(else_b)
-                } else {
-                    false
-                }
-            }
-            Stmt::Assert { expr: Expr::BoolLit(false, _), .. } => true,
+            Stmt::If {
+                then_branch,
+                else_branch: Some(else_b),
+                ..
+            } => self.surely_returns(then_branch) && self.surely_returns(else_b),
+            Stmt::Assert {
+                expr: Expr::BoolLit(false, _),
+                ..
+            } => true,
             Stmt::Receive { cases, .. } => {
-                !cases.is_empty() && cases.iter().all(|c| self.all_paths_return(&c.handler.body.stmts))
+                !cases.is_empty()
+                    && cases
+                        .iter()
+                        .all(|c| self.all_paths_return(&c.handler.body.stmts))
             }
             _ => false,
         }
@@ -1959,12 +2244,22 @@ impl<'a> TypeChecker<'a> {
                                 match item {
                                     StateBodyItem::Entry(ee) => {
                                         if let Some(h) = &ee.anon_handler {
-                                            self.check_spec_purity(&h.body, &m.name, &state.name, &mut Vec::new());
+                                            self.check_spec_purity(
+                                                &h.body,
+                                                &m.name,
+                                                &state.name,
+                                                &mut Vec::new(),
+                                            );
                                         }
                                     }
                                     StateBodyItem::OnEventDoAction(on) => {
                                         if let Some(h) = &on.anon_handler {
-                                            self.check_spec_purity(&h.body, &m.name, &state.name, &mut Vec::new());
+                                            self.check_spec_purity(
+                                                &h.body,
+                                                &m.name,
+                                                &state.name,
+                                                &mut Vec::new(),
+                                            );
                                         }
                                     }
                                     _ => {}
@@ -2005,7 +2300,11 @@ impl<'a> TypeChecker<'a> {
                     self.check_exit_stmt(s, machine, state);
                 }
             }
-            Stmt::If { then_branch, else_branch, .. } => {
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 self.check_exit_stmt(then_branch, machine, state);
                 if let Some(eb) = else_branch {
                     self.check_exit_stmt(eb, machine, state);
@@ -2034,7 +2333,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_spec_purity(&mut self, body: &FunctionBody, machine: &str, context: &str, calls: &mut Vec<String>) {
+    fn check_spec_purity(
+        &mut self,
+        body: &FunctionBody,
+        machine: &str,
+        context: &str,
+        calls: &mut Vec<String>,
+    ) {
         for stmt in &body.stmts {
             self.check_spec_stmt(stmt, machine, context, calls);
         }
@@ -2046,7 +2351,13 @@ impl<'a> TypeChecker<'a> {
     /// when it is reached through a call, since Phase 4 checks a global function
     /// as an ordinary one. A function already in the chain is not entered again,
     /// so recursion ends.
-    fn check_spec_stmt(&mut self, stmt: &Stmt, machine: &str, context: &str, calls: &mut Vec<String>) {
+    fn check_spec_stmt(
+        &mut self,
+        stmt: &Stmt,
+        machine: &str,
+        context: &str,
+        calls: &mut Vec<String>,
+    ) {
         match stmt {
             Stmt::Send { span, .. } if !calls.is_empty() => {
                 self.err(
@@ -2077,11 +2388,18 @@ impl<'a> TypeChecker<'a> {
                     self.check_spec_stmt(s, machine, context, calls);
                 }
             }
-            Stmt::If { cond, then_branch, else_branch, span } => {
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
                 // Check for nondeterminism ($) in spec monitors
                 if self.expr_contains_nondet(cond) {
                     self.err(
-                        format!("spec machine '{machine}' cannot use nondeterminism (in {context})"),
+                        format!(
+                            "spec machine '{machine}' cannot use nondeterminism (in {context})"
+                        ),
                         *span,
                     );
                 }
@@ -2093,15 +2411,15 @@ impl<'a> TypeChecker<'a> {
             Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
                 self.check_spec_stmt(body, machine, context, calls);
             }
-            Stmt::FunCall { name, span: _, .. } if !calls.contains(name) => {
+            Stmt::FunCall { name, .. } if !calls.contains(name) => {
                 // Check if the called function contains forbidden operations
-                if let Some(fun) = self.global_funs_ast.get(name).cloned() {
-                    if let Some(body) = &fun.body {
-                        calls.push(name.clone());
-                        let context = format!("function '{name}' called from {context}");
-                        self.check_spec_purity(body, machine, &context, calls);
-                        calls.pop();
-                    }
+                if let Some(fun) = self.global_funs_ast.get(name).cloned()
+                    && let Some(body) = &fun.body
+                {
+                    calls.push(name.clone());
+                    let context = format!("function '{name}' called from {context}");
+                    self.check_spec_purity(body, machine, &context, calls);
+                    calls.pop();
                 }
             }
             _ => {}
@@ -2112,7 +2430,9 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::Nondet(_) => true,
             Expr::Choose(_, _) => true,
-            Expr::Paren(inner, _) | Expr::Neg(inner, _) | Expr::Not(inner, _) => self.expr_contains_nondet(inner),
+            Expr::Paren(inner, _) | Expr::Neg(inner, _) | Expr::Not(inner, _) => {
+                self.expr_contains_nondet(inner)
+            }
             Expr::BinOp(_, l, r, _) => self.expr_contains_nondet(l) || self.expr_contains_nondet(r),
             _ => false,
         }
@@ -2127,7 +2447,10 @@ impl<'a> TypeChecker<'a> {
 fn can_check_argument(expected: &PResolvedType, actual: &PResolvedType) -> bool {
     !mentions(expected, &|t| matches!(t, PResolvedType::Foreign(_)))
         && !mentions(actual, &|t| {
-            matches!(t, PResolvedType::Any | PResolvedType::Void | PResolvedType::Foreign(_))
+            matches!(
+                t,
+                PResolvedType::Any | PResolvedType::Void | PResolvedType::Foreign(_)
+            )
         })
 }
 
@@ -2135,7 +2458,9 @@ fn can_check_argument(expected: &PResolvedType, actual: &PResolvedType) -> bool 
 fn mentions(ty: &PResolvedType, pred: &dyn Fn(&PResolvedType) -> bool) -> bool {
     pred(ty)
         || match ty {
-            PResolvedType::Seq(t) | PResolvedType::Set(t) | PResolvedType::TypeDef(_, t) => mentions(t, pred),
+            PResolvedType::Seq(t) | PResolvedType::Set(t) | PResolvedType::TypeDef(_, t) => {
+                mentions(t, pred)
+            }
             PResolvedType::Map(k, v) => mentions(k, pred) || mentions(v, pred),
             PResolvedType::Tuple(ts) => ts.iter().any(|t| mentions(t, pred)),
             PResolvedType::NamedTuple(fields) => fields.iter().any(|(_, t)| mentions(t, pred)),

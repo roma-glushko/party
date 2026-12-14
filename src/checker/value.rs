@@ -11,8 +11,8 @@ pub enum PValue {
     Int(i64),
     Float(OrderedFloat),
     String(String),
-    MachineRef(usize), // machine ID
-    EventId(String),   // event name
+    MachineRef(usize),       // machine ID
+    EventId(String),         // event name
     EnumVal(String, String), // enum type name, element name
     Seq(Vec<PValue>),
     Set(Vec<PValue>), // sorted vec for determinism
@@ -49,22 +49,42 @@ impl std::hash::Hash for OrderedFloat {
 }
 
 impl PValue {
-    pub fn default_int() -> Self { PValue::Int(0) }
-    pub fn default_bool() -> Self { PValue::Bool(false) }
-    pub fn default_float() -> Self { PValue::Float(OrderedFloat(0.0)) }
-    pub fn default_string() -> Self { PValue::String(String::new()) }
+    pub fn default_int() -> Self {
+        PValue::Int(0)
+    }
+    pub fn default_bool() -> Self {
+        PValue::Bool(false)
+    }
+    pub fn default_float() -> Self {
+        PValue::Float(OrderedFloat(0.0))
+    }
+    pub fn default_string() -> Self {
+        PValue::String(String::new())
+    }
 
     pub fn as_bool(&self) -> Option<bool> {
-        match self { PValue::Bool(b) => Some(*b), _ => None }
+        match self {
+            PValue::Bool(b) => Some(*b),
+            _ => None,
+        }
     }
     pub fn as_int(&self) -> Option<i64> {
-        match self { PValue::Int(i) => Some(*i), _ => None }
+        match self {
+            PValue::Int(i) => Some(*i),
+            _ => None,
+        }
     }
     pub fn as_float(&self) -> Option<f64> {
-        match self { PValue::Float(f) => Some(f.0), _ => None }
+        match self {
+            PValue::Float(f) => Some(f.0),
+            _ => None,
+        }
     }
     pub fn as_machine_ref(&self) -> Option<usize> {
-        match self { PValue::MachineRef(id) => Some(*id), _ => None }
+        match self {
+            PValue::MachineRef(id) => Some(*id),
+            _ => None,
+        }
     }
 
     pub fn is_null(&self) -> bool {
@@ -95,7 +115,9 @@ impl fmt::Display for PValue {
             PValue::Seq(items) => {
                 write!(f, "[")?;
                 for (i, v) in items.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{v}")?;
                 }
                 write!(f, "]")
@@ -103,7 +125,9 @@ impl fmt::Display for PValue {
             PValue::Set(items) => {
                 write!(f, "{{")?;
                 for (i, v) in items.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{v}")?;
                 }
                 write!(f, "}}")
@@ -111,7 +135,9 @@ impl fmt::Display for PValue {
             PValue::Map(items) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in items.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{k} -> {v}")?;
                 }
                 write!(f, "}}")
@@ -119,7 +145,9 @@ impl fmt::Display for PValue {
             PValue::Tuple(fields) => {
                 write!(f, "(")?;
                 for (i, v) in fields.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{v}")?;
                 }
                 write!(f, ")")
@@ -127,7 +155,9 @@ impl fmt::Display for PValue {
             PValue::NamedTuple(fields) => {
                 write!(f, "(")?;
                 for (i, (name, v)) in fields.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{name} = {v}")?;
                 }
                 write!(f, ")")

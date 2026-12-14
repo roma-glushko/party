@@ -69,6 +69,12 @@ pub struct Tracer {
     seq: usize,
 }
 
+impl Default for Tracer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Tracer {
     pub fn new() -> Self {
         Self {
@@ -117,8 +123,16 @@ impl Tracer {
 
     /// Print only the last N events (for concise error reporting).
     pub fn print_tail(&self, n: usize) {
-        let start = if self.events.len() > n { self.events.len() - n } else { 0 };
-        eprintln!("=== Execution Trace (last {} of {} steps) ===", self.events.len() - start, self.events.len());
+        let start = if self.events.len() > n {
+            self.events.len() - n
+        } else {
+            0
+        };
+        eprintln!(
+            "=== Execution Trace (last {} of {} steps) ===",
+            self.events.len() - start,
+            self.events.len()
+        );
         if start > 0 {
             eprintln!("  ... ({start} earlier events omitted)");
         }
@@ -130,6 +144,10 @@ impl Tracer {
 
     pub fn len(&self) -> usize {
         self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -148,29 +166,41 @@ pub struct Schedule {
     pub nondet_choices: Vec<bool>,
 }
 
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Serializes to the human-readable .prun format, which `Schedule::parse` reads back.
+impl fmt::Display for Schedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheduling = self
+            .scheduling_choices
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let nondet = self
+            .nondet_choices
+            .iter()
+            .map(|c| if *c { "T" } else { "F" })
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(f, "# PLang schedule replay file (.prun)")?;
+        writeln!(f, "# Scheduling choices (machine index per step)")?;
+        writeln!(f, "scheduling: {scheduling}")?;
+        writeln!(f, "# Nondeterministic boolean choices")?;
+        writeln!(f, "nondet: {nondet}")
+    }
+}
+
 impl Schedule {
     pub fn new() -> Self {
         Self {
             scheduling_choices: Vec::new(),
             nondet_choices: Vec::new(),
         }
-    }
-
-    /// Serialize to a human-readable string.
-    pub fn to_string(&self) -> String {
-        let mut s = String::new();
-        s.push_str("# PLang schedule replay file (.prun)\n");
-        s.push_str("# Scheduling choices (machine index per step)\n");
-        s.push_str("scheduling: ");
-        s.push_str(&self.scheduling_choices.iter()
-            .map(|c| c.to_string()).collect::<Vec<_>>().join(","));
-        s.push('\n');
-        s.push_str("# Nondeterministic boolean choices\n");
-        s.push_str("nondet: ");
-        s.push_str(&self.nondet_choices.iter()
-            .map(|c| if *c { "T" } else { "F" }).collect::<Vec<_>>().join(","));
-        s.push('\n');
-        s
     }
 
     /// Parse from string.
@@ -180,7 +210,9 @@ impl Schedule {
 
         for line in input.lines() {
             let line = line.trim();
-            if line.starts_with('#') || line.is_empty() { continue; }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
 
             if let Some(rest) = line.strip_prefix("scheduling:") {
                 let rest = rest.trim();
@@ -188,8 +220,10 @@ impl Schedule {
                     for part in rest.split(',') {
                         let part = part.trim();
                         if !part.is_empty() {
-                            scheduling.push(part.parse::<usize>()
-                                .map_err(|e| format!("bad scheduling choice: {e}"))?);
+                            scheduling.push(
+                                part.parse::<usize>()
+                                    .map_err(|e| format!("bad scheduling choice: {e}"))?,
+                            );
                         }
                     }
                 }

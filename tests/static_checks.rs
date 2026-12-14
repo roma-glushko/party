@@ -22,7 +22,11 @@ fn errors(sources: &[&str]) -> Vec<String> {
 
 fn assert_ok(sources: &[&str]) {
     let errs = errors(sources);
-    assert!(errs.is_empty(), "expected no errors, got:\n{}", errs.join("\n"));
+    assert!(
+        errs.is_empty(),
+        "expected no errors, got:\n{}",
+        errs.join("\n")
+    );
 }
 
 fn assert_single_error(sources: &[&str], expected: &str) {
@@ -54,7 +58,9 @@ fn int_literal_beyond_i64_is_rejected_instead_of_becoming_zero() {
 
 #[test]
 fn int_literals_within_i32_are_accepted() {
-    assert_ok(&["machine Main { start state S { entry { var a: int; a = 2147483647; a = -2147483647; } } }"]);
+    assert_ok(&[
+        "machine Main { start state S { entry { var a: int; a = 2147483647; a = -2147483647; } } }",
+    ]);
 }
 
 #[test]
@@ -188,7 +194,10 @@ const HELPER: &str = "fun helper(a: int, b: int): int { return a + b; }";
 #[test]
 fn function_argument_type_mismatch_is_rejected() {
     assert_single_error(
-        &[HELPER, r#"machine Main { start state S { entry { var x: int; x = helper(1, "str"); } } }"#],
+        &[
+            HELPER,
+            r#"machine Main { start state S { entry { var x: int; x = helper(1, "str"); } } }"#,
+        ],
         "function 'helper' argument 'b' type mismatch: expected int, got string",
     );
 }
@@ -196,11 +205,17 @@ fn function_argument_type_mismatch_is_rejected() {
 #[test]
 fn function_call_statement_checks_argument_count_and_types() {
     assert_single_error(
-        &[HELPER, "machine Main { start state S { entry { helper(1); } } }"],
+        &[
+            HELPER,
+            "machine Main { start state S { entry { helper(1); } } }",
+        ],
         "function 'helper' expects 2 arguments, got 1",
     );
     assert_single_error(
-        &[HELPER, "machine Main { start state S { entry { helper(1, true); } } }"],
+        &[
+            HELPER,
+            "machine Main { start state S { entry { helper(1, true); } } }",
+        ],
         "argument 'b' type mismatch",
     );
 }
@@ -288,7 +303,9 @@ fn goto_with_payload_to_state_whose_entry_takes_none_is_rejected() {
 #[test]
 fn goto_payload_type_mismatch_is_rejected() {
     assert_single_error(
-        &[r#"machine Main { start state S { entry { goto T, "s"; } } state T { entry (x: int) { } } }"#],
+        &[
+            r#"machine Main { start state S { entry { goto T, "s"; } } state T { entry (x: int) { } } }"#,
+        ],
         "goto 'T' payload type mismatch: expected int, got string",
     );
 }
@@ -297,7 +314,9 @@ fn goto_payload_type_mismatch_is_rejected() {
 fn goto_with_several_values_is_rejected() {
     // An entry takes at most one parameter, so P counts values rather than packing a tuple.
     assert_single_error(
-        &["machine Main { start state S { entry { goto T, 1, 2; } } state T { entry (x: int) { } } }"],
+        &[
+            "machine Main { start state S { entry { goto T, 1, 2; } } state T { entry (x: int) { } } }",
+        ],
         "goto 'T' takes one payload of type int, got 2 values",
     );
 }
@@ -360,9 +379,16 @@ fn forbidden_operations_in_spec_monitors_are_reported_once() {
         }
         machine Main { start state S { } }
         "#]);
-    let receive_errors: Vec<_> = errs.iter().filter(|e| e.contains("cannot use receive")).collect();
+    let receive_errors: Vec<_> = errs
+        .iter()
+        .filter(|e| e.contains("cannot use receive"))
+        .collect();
     assert_eq!(receive_errors.len(), 1, "errors:\n{}", errs.join("\n"));
-    assert!(receive_errors[0].contains("spec machine 'Watcher'"), "errors:\n{}", errs.join("\n"));
+    assert!(
+        receive_errors[0].contains("spec machine 'Watcher'"),
+        "errors:\n{}",
+        errs.join("\n")
+    );
 }
 
 #[test]
@@ -376,7 +402,8 @@ fn forbidden_operation_reached_through_a_call_from_a_spec_monitor_is_reported() 
         machine Main { start state S { } }
         "#]);
     assert!(
-        errs.iter().any(|e| e.contains("cannot send events (in function 'notify'")),
+        errs.iter()
+            .any(|e| e.contains("cannot send events (in function 'notify'")),
         "errors:\n{}",
         errs.join("\n")
     );
@@ -392,7 +419,11 @@ fn forbidden_operation_in_spec_monitor_exit_handler_is_reported() {
         machine Main { start state S { } }
         "#]);
     assert_eq!(errs.len(), 1, "errors:\n{}", errs.join("\n"));
-    assert!(errs[0].contains("cannot announce events"), "errors:\n{}", errs.join("\n"));
+    assert!(
+        errs[0].contains("cannot announce events"),
+        "errors:\n{}",
+        errs.join("\n")
+    );
 }
 
 #[test]

@@ -108,11 +108,13 @@ mod tests {
                     .any(|name| entry.to_string_lossy().contains(name));
 
                 match (lex(&source), is_expected_failure) {
-                    (Ok(_), false) => {}             // expected success
-                    (Err(_), true) => {}             // expected failure
+                    (Ok(_), false) => {} // expected success
+                    (Err(_), true) => {} // expected failure
                     (Ok(_), true) => {
-                        unexpected_failures
-                            .push(format!("{}: expected lex error but succeeded", entry.display()));
+                        unexpected_failures.push(format!(
+                            "{}: expected lex error but succeeded",
+                            entry.display()
+                        ));
                     }
                     (Err(e), false) => {
                         unexpected_failures.push(format!("{}: {e}", entry.display()));
