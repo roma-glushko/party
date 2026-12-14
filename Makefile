@@ -1,4 +1,7 @@
-.PHONY: build release lint test test-e2e clean install verify-raft verify-elevator help
+.PHONY: build release lint test test-e2e clean install verify-raft verify-elevator verify-examples help
+
+# Each directory under examples/ holding .p files is one P project.
+EXAMPLES := $(patsubst %/,%,$(sort $(dir $(wildcard examples/*/*.p))))
 
 all: lint test build ## Run lint, tests, and build
 
@@ -15,10 +18,9 @@ release: ## Build optimized release binary
 lint: ## Check formatting, run clippy, lint P examples
 	cargo fmt -- --check
 	cargo clippy --all-targets -- -D warnings
-	cargo run -q -- format --check examples/raft
-	cargo run -q -- lint examples/raft
-	cargo run -q -- format --check examples/elevator
-	cargo run -q -- lint examples/elevator
+	@for ex in $(EXAMPLES); do \
+		cargo run -q -- format --check $$ex && cargo run -q -- lint $$ex || exit 1; \
+	done
 
 test: ## Run all test suites
 	cargo test
@@ -37,3 +39,9 @@ verify-raft: ## Run model checker on the Raft example
 
 verify-elevator: ## Run model checker on the Elevator example
 	cargo run -q -- verify examples/elevator -t TestElevator
+
+# Raft is left out because its model currently has a two-leaders counterexample.
+verify-examples: ## Run model checker on every example except Raft
+	@for ex in $(filter-out examples/raft,$(EXAMPLES)); do \
+		cargo run -q -- verify $$ex || exit 1; \
+	done
