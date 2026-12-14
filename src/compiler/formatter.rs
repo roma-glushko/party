@@ -18,7 +18,7 @@ pub fn format_program(program: &Program) -> String {
 
 pub fn format_program_with_source(program: &Program, source: &str) -> String {
     let comments = extract_comments(source);
-    let mut f = Formatter::new(comments, source);
+    let mut f = Formatter::new(comments);
     f.fmt_program(program);
     f.output
 }
@@ -30,9 +30,8 @@ const INDENT: &str = "  ";
 #[derive(Debug, Clone)]
 struct Comment {
     text: String,
-    start: usize,   // byte offset
-    end: usize,     // byte offset
-    inline: bool,   // true if code precedes this comment on the same line
+    start: usize, // byte offset
+    inline: bool, // true if code precedes this comment on the same line
 }
 
 /// Extract all comments from source with their byte offsets.
@@ -51,7 +50,11 @@ fn extract_comments(source: &str) -> Vec<Comment> {
             }
             let text = source[start..i].trim_end().to_string();
             let inline = is_inline_comment(source, start);
-            comments.push(Comment { text, start, end: i, inline });
+            comments.push(Comment {
+                text,
+                start,
+                inline,
+            });
         } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             // Block comment
             let start = i;
@@ -59,18 +62,28 @@ fn extract_comments(source: &str) -> Vec<Comment> {
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            if i + 1 < len { i += 2; } // skip */
+            if i + 1 < len {
+                i += 2;
+            } // skip */
             let text = source[start..i].to_string();
             let inline = is_inline_comment(source, start);
-            comments.push(Comment { text, start, end: i, inline });
+            comments.push(Comment {
+                text,
+                start,
+                inline,
+            });
         } else if bytes[i] == b'"' {
             // Skip string literals
             i += 1;
             while i < len && bytes[i] != b'"' {
-                if bytes[i] == b'\\' { i += 1; }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
                 i += 1;
             }
-            if i < len { i += 1; }
+            if i < len {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -97,18 +110,16 @@ struct Formatter {
     output: String,
     indent: usize,
     comments: Vec<Comment>,
-    comment_cursor: usize,  // index of next comment to consider
-    source: String,
+    comment_cursor: usize, // index of next comment to consider
 }
 
 impl Formatter {
-    fn new(comments: Vec<Comment>, source: &str) -> Self {
+    fn new(comments: Vec<Comment>) -> Self {
         Self {
             output: String::new(),
             indent: 0,
             comments,
             comment_cursor: 0,
-            source: source.to_string(),
         }
     }
 
@@ -138,7 +149,9 @@ impl Formatter {
     /// Emit all standalone (non-inline) comments whose start offset is before `before_offset`.
     fn emit_leading_comments(&mut self, before_offset: usize) {
         while self.comment_cursor < self.comments.len() {
-            if self.comments[self.comment_cursor].start >= before_offset { break; }
+            if self.comments[self.comment_cursor].start >= before_offset {
+                break;
+            }
             if !self.comments[self.comment_cursor].inline {
                 let text = self.comments[self.comment_cursor].text.clone();
                 self.push(&text);
@@ -154,10 +167,17 @@ impl Formatter {
     fn emit_inline_comment_after(&mut self, after_offset: usize) {
         while self.comment_cursor < self.comments.len() {
             let c = &self.comments[self.comment_cursor];
-            if c.start < after_offset { self.comment_cursor += 1; continue; }
-            if !c.inline { break; }
+            if c.start < after_offset {
+                self.comment_cursor += 1;
+                continue;
+            }
+            if !c.inline {
+                break;
+            }
             let text = c.text.clone();
-            while self.output.ends_with(' ') { self.output.pop(); }
+            while self.output.ends_with(' ') {
+                self.output.pop();
+            }
             self.push("  ");
             self.push(&text);
             self.comment_cursor += 1;
@@ -182,29 +202,36 @@ impl Formatter {
 
     /// Check if a function body is "short" enough to render on one line.
     fn is_short_body(body: &FunctionBody) -> bool {
-        if !body.var_decls.is_empty() { return false; }
-        if body.stmts.is_empty() { return true; }
-        if body.stmts.len() > 1 { return false; }
-        match &body.stmts[0] {
-            Stmt::NoStmt(_) | Stmt::Break(_) | Stmt::Continue(_) => true,
-            Stmt::Return { value: None, .. } => true,
-            Stmt::Assign { .. } => true,
-            _ => false,
+        if !body.var_decls.is_empty() {
+            return false;
         }
+        if body.stmts.is_empty() {
+            return true;
+        }
+        if body.stmts.len() > 1 {
+            return false;
+        }
+        matches!(
+            &body.stmts[0],
+            Stmt::NoStmt(_)
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Return { value: None, .. }
+                | Stmt::Assign { .. }
+        )
     }
 
     // ---- Program ----
 
     fn fmt_program(&mut self, prog: &Program) {
         let mut prev_kind = DeclKind::None;
-        let mut prev_end: usize = 0;
+        let _prev_end: usize = 0;
         for decl in &prog.decls {
             let kind = decl_kind(decl);
             let span = decl_span(decl);
 
             if prev_kind != DeclKind::None
-                && (kind != prev_kind
-                    || matches!(kind, DeclKind::Machine | DeclKind::Spec))
+                && (kind != prev_kind || matches!(kind, DeclKind::Machine | DeclKind::Spec))
             {
                 self.blank_line();
             }
@@ -277,7 +304,9 @@ impl Formatter {
             PType::Tuple(ts) => {
                 self.push("(");
                 for (i, t) in ts.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.fmt_type(t);
                 }
                 self.push(")");
@@ -285,7 +314,9 @@ impl Formatter {
             PType::NamedTuple(fields) => {
                 self.push("(");
                 for (i, (name, ty)) in fields.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.push(name);
                     self.push(": ");
                     self.fmt_type(ty);
@@ -314,7 +345,9 @@ impl Formatter {
         self.push(&e.name);
         self.push(" { ");
         for (i, elem) in e.elements.iter().enumerate() {
-            if i > 0 { self.push(", "); }
+            if i > 0 {
+                self.push(", ");
+            }
             self.push(&elem.name);
             if let Some(val) = elem.value {
                 self.push(&format!(" = {val}"));
@@ -352,11 +385,11 @@ impl Formatter {
             self.fmt_type(payload);
         }
         self.push(")");
-        if let Some(receives) = &i.receives {
-            if !receives.is_empty() {
-                self.push(" receives ");
-                self.push(&receives.join(", "));
-            }
+        if let Some(receives) = &i.receives
+            && !receives.is_empty()
+        {
+            self.push(" receives ");
+            self.push(&receives.join(", "));
         }
         self.push(";");
         self.newline();
@@ -386,19 +419,19 @@ impl Formatter {
             self.push(&m.name);
         }
 
-        if let Some(receives) = &m.receives {
-            if !receives.is_empty() {
-                self.push(" receives ");
-                self.push(&receives.join(", "));
-                self.push(";");
-            }
+        if let Some(receives) = &m.receives
+            && !receives.is_empty()
+        {
+            self.push(" receives ");
+            self.push(&receives.join(", "));
+            self.push(";");
         }
-        if let Some(sends) = &m.sends {
-            if !sends.is_empty() {
-                self.push(" sends ");
-                self.push(&sends.join(", "));
-                self.push(";");
-            }
+        if let Some(sends) = &m.sends
+            && !sends.is_empty()
+        {
+            self.push(" sends ");
+            self.push(&sends.join(", "));
+            self.push(";");
         }
 
         self.push(" {");
@@ -418,7 +451,9 @@ impl Formatter {
             } else {
                 self.output.push('\n');
             }
-            for _ in 0..self.indent { self.push(INDENT); }
+            for _ in 0..self.indent {
+                self.push(INDENT);
+            }
             self.emit_leading_comments(state.span.start);
             self.fmt_state(state);
             self.output.push('\n');
@@ -429,7 +464,9 @@ impl Formatter {
             if i > 0 || !m.body.states.is_empty() || !m.body.vars.is_empty() {
                 self.blank_line();
             }
-            for _ in 0..self.indent { self.push(INDENT); }
+            for _ in 0..self.indent {
+                self.push(INDENT);
+            }
             self.emit_leading_comments(fun.span.start);
             self.fmt_fun(fun);
         }
@@ -460,9 +497,15 @@ impl Formatter {
     // ---- State ----
 
     fn fmt_state(&mut self, s: &StateDecl) {
-        if s.is_start { self.push("start "); }
-        if let Some(Temperature::Hot) = s.temperature { self.push("hot "); }
-        if let Some(Temperature::Cold) = s.temperature { self.push("cold "); }
+        if s.is_start {
+            self.push("start ");
+        }
+        if let Some(Temperature::Hot) = s.temperature {
+            self.push("hot ");
+        }
+        if let Some(Temperature::Cold) = s.temperature {
+            self.push("cold ");
+        }
         self.push("state ");
         self.push(&s.name);
         self.push(" {");
@@ -471,13 +514,19 @@ impl Formatter {
         let mut had_entry_exit = false;
         for item in &s.items {
             let item_span = state_item_span(item);
-            let is_handler = matches!(item,
-                StateBodyItem::OnEventDoAction(_) | StateBodyItem::OnEventGotoState(_)
-                | StateBodyItem::Defer(_, _) | StateBodyItem::Ignore(_, _));
+            let is_handler = matches!(
+                item,
+                StateBodyItem::OnEventDoAction(_)
+                    | StateBodyItem::OnEventGotoState(_)
+                    | StateBodyItem::Defer(_, _)
+                    | StateBodyItem::Ignore(_, _)
+            );
 
             if is_handler && had_entry_exit {
                 self.blank_line();
-                for _ in 0..self.indent { self.push(INDENT); }
+                for _ in 0..self.indent {
+                    self.push(INDENT);
+                }
                 self.emit_leading_comments(item_span.start);
                 self.fmt_state_item(item);
                 had_entry_exit = false;
@@ -593,7 +642,9 @@ impl Formatter {
         self.push(&f.name);
         self.push("(");
         for (i, p) in f.params.iter().enumerate() {
-            if i > 0 { self.push(", "); }
+            if i > 0 {
+                self.push(", ");
+            }
             self.push(&p.name);
             self.push(": ");
             self.fmt_type(&p.ty);
@@ -684,7 +735,12 @@ impl Formatter {
                 self.fmt_expr(rvalue);
                 self.push(";");
             }
-            Stmt::Insert { lvalue, index, value, .. } => {
+            Stmt::Insert {
+                lvalue,
+                index,
+                value,
+                ..
+            } => {
                 self.fmt_lvalue(lvalue);
                 self.push(" += (");
                 self.fmt_expr(index);
@@ -702,7 +758,11 @@ impl Formatter {
                 self.fmt_lvalue(lvalue);
                 self.push(" -= (");
                 // Unwrap Paren to avoid double-wrapping: -= ((x)) → -= (x)
-                let inner = if let Expr::Paren(inner, _) = key { inner } else { key };
+                let inner = if let Expr::Paren(inner, _) = key {
+                    inner
+                } else {
+                    key
+                };
                 self.fmt_expr(inner);
                 self.push(");");
             }
@@ -712,7 +772,12 @@ impl Formatter {
                 self.push(") ");
                 self.fmt_stmt(body);
             }
-            Stmt::Foreach { item, collection, body, .. } => {
+            Stmt::Foreach {
+                item,
+                collection,
+                body,
+                ..
+            } => {
                 self.push("foreach (");
                 self.push(item);
                 self.push(" in ");
@@ -720,7 +785,12 @@ impl Formatter {
                 self.push(") ");
                 self.fmt_stmt(body);
             }
-            Stmt::If { cond, then_branch, else_branch, .. } => {
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 self.push("if (");
                 self.fmt_expr(cond);
                 self.push(") ");
@@ -730,7 +800,9 @@ impl Formatter {
                     self.fmt_stmt(eb);
                 }
             }
-            Stmt::CtorStmt { interface, args, .. } => {
+            Stmt::CtorStmt {
+                interface, args, ..
+            } => {
                 self.push("new ");
                 self.push(interface);
                 self.push("(");
@@ -752,7 +824,12 @@ impl Formatter {
                 }
                 self.push(";");
             }
-            Stmt::Send { target, event, args, .. } => {
+            Stmt::Send {
+                target,
+                event,
+                args,
+                ..
+            } => {
                 self.push("send ");
                 self.fmt_expr(target);
                 self.push(", ");
@@ -806,11 +883,19 @@ impl Formatter {
             Expr::IntLit(v, _) => self.push(&v.to_string()),
             Expr::FloatLit(v, _) => {
                 let s = format!("{v}");
-                if s.contains('.') { self.push(&s); }
-                else { let s2 = format!("{v}.0"); self.push(&s2); }
+                if s.contains('.') {
+                    self.push(&s);
+                } else {
+                    let s2 = format!("{v}.0");
+                    self.push(&s2);
+                }
             }
             Expr::BoolLit(v, _) => self.push(if *v { "true" } else { "false" }),
-            Expr::StringLit(s, _) => { self.push("\""); self.push(s); self.push("\""); }
+            Expr::StringLit(s, _) => {
+                self.push("\"");
+                self.push(s);
+                self.push("\"");
+            }
             Expr::NullLit(_) => self.push("null"),
             Expr::This(_) => self.push("this"),
             Expr::HaltEvent(_) => self.push("halt"),
@@ -820,16 +905,22 @@ impl Formatter {
             Expr::UnnamedTuple(fields, _) => {
                 self.push("(");
                 for (i, f) in fields.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.fmt_expr(f);
                 }
-                if fields.len() == 1 { self.push(","); }
+                if fields.len() == 1 {
+                    self.push(",");
+                }
                 self.push(")");
             }
             Expr::NamedTuple(fields, _) => {
                 self.push("(");
                 for (i, (name, val)) in fields.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.push(name);
                     self.push(" = ");
                     self.fmt_expr(val);
@@ -851,10 +942,26 @@ impl Formatter {
                 self.fmt_expr(index);
                 self.push("]");
             }
-            Expr::Keys(inner, _) => { self.push("keys("); self.fmt_expr(inner); self.push(")"); }
-            Expr::Values(inner, _) => { self.push("values("); self.fmt_expr(inner); self.push(")"); }
-            Expr::Sizeof(inner, _) => { self.push("sizeof("); self.fmt_expr(inner); self.push(")"); }
-            Expr::Default(ty, _) => { self.push("default("); self.fmt_type(ty); self.push(")"); }
+            Expr::Keys(inner, _) => {
+                self.push("keys(");
+                self.fmt_expr(inner);
+                self.push(")");
+            }
+            Expr::Values(inner, _) => {
+                self.push("values(");
+                self.fmt_expr(inner);
+                self.push(")");
+            }
+            Expr::Sizeof(inner, _) => {
+                self.push("sizeof(");
+                self.fmt_expr(inner);
+                self.push(")");
+            }
+            Expr::Default(ty, _) => {
+                self.push("default(");
+                self.fmt_type(ty);
+                self.push(")");
+            }
             Expr::New(name, args, _) => {
                 self.push("new ");
                 self.push(name);
@@ -868,17 +975,30 @@ impl Formatter {
                 self.fmt_expr_list(args);
                 self.push(")");
             }
-            Expr::Neg(inner, _) => { self.push("-"); self.fmt_expr(inner); }
-            Expr::Not(inner, _) => { self.push("!"); self.fmt_expr(inner); }
+            Expr::Neg(inner, _) => {
+                self.push("-");
+                self.fmt_expr(inner);
+            }
+            Expr::Not(inner, _) => {
+                self.push("!");
+                self.fmt_expr(inner);
+            }
             Expr::BinOp(op, lhs, rhs, _) => {
                 self.fmt_expr(lhs);
                 self.push(match op {
-                    BinOp::Add => " + ", BinOp::Sub => " - ",
-                    BinOp::Mul => " * ", BinOp::Div => " / ", BinOp::Mod => " % ",
-                    BinOp::Eq => " == ", BinOp::Ne => " != ",
-                    BinOp::Lt => " < ", BinOp::Gt => " > ",
-                    BinOp::Le => " <= ", BinOp::Ge => " >= ",
-                    BinOp::And => " && ", BinOp::Or => " || ",
+                    BinOp::Add => " + ",
+                    BinOp::Sub => " - ",
+                    BinOp::Mul => " * ",
+                    BinOp::Div => " / ",
+                    BinOp::Mod => " % ",
+                    BinOp::Eq => " == ",
+                    BinOp::Ne => " != ",
+                    BinOp::Lt => " < ",
+                    BinOp::Gt => " > ",
+                    BinOp::Le => " <= ",
+                    BinOp::Ge => " >= ",
+                    BinOp::And => " && ",
+                    BinOp::Or => " || ",
                     BinOp::In => " in ",
                 });
                 self.fmt_expr(rhs);
@@ -890,14 +1010,19 @@ impl Formatter {
             }
             Expr::Choose(arg, _) => {
                 self.push("choose(");
-                if let Some(a) = arg { self.fmt_expr(a); }
+                if let Some(a) = arg {
+                    self.fmt_expr(a);
+                }
                 self.push(")");
             }
             Expr::FormatString(fmt, args, _) => {
                 self.push("format(\"");
                 self.push(fmt);
                 self.push("\"");
-                for a in args { self.push(", "); self.fmt_expr(a); }
+                for a in args {
+                    self.push(", ");
+                    self.fmt_expr(a);
+                }
                 self.push(")");
             }
             Expr::Paren(inner, _) => {
@@ -910,7 +1035,9 @@ impl Formatter {
 
     fn fmt_expr_list(&mut self, exprs: &[Expr]) {
         for (i, e) in exprs.iter().enumerate() {
-            if i > 0 { self.push(", "); }
+            if i > 0 {
+                self.push(", ");
+            }
             self.fmt_expr(e);
         }
     }
@@ -919,13 +1046,19 @@ impl Formatter {
         match lv {
             LValue::Var(name, _) => self.push(name),
             LValue::NamedTupleField(base, field, _) => {
-                self.fmt_lvalue(base); self.push("."); self.push(field);
+                self.fmt_lvalue(base);
+                self.push(".");
+                self.push(field);
             }
             LValue::TupleField(base, idx, _) => {
-                self.fmt_lvalue(base); self.push(&format!(".{idx}"));
+                self.fmt_lvalue(base);
+                self.push(&format!(".{idx}"));
             }
             LValue::Index(base, index, _) => {
-                self.fmt_lvalue(base); self.push("["); self.fmt_expr(index); self.push("]");
+                self.fmt_lvalue(base);
+                self.push("[");
+                self.fmt_expr(index);
+                self.push("]");
             }
         }
     }
@@ -934,11 +1067,17 @@ impl Formatter {
 
     fn fmt_mod_expr(&mut self, expr: &ModExpr) {
         match expr {
-            ModExpr::Paren(inner) => { self.push("("); self.fmt_mod_expr(inner); self.push(")"); }
+            ModExpr::Paren(inner) => {
+                self.push("(");
+                self.fmt_mod_expr(inner);
+                self.push(")");
+            }
             ModExpr::Primitive(binds) => {
                 self.push("{ ");
                 for (i, b) in binds.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.push(&b.machine);
                     if let Some(iface) = &b.interface {
                         self.push(" -> ");
@@ -951,37 +1090,52 @@ impl Formatter {
             ModExpr::Compose(exprs) => {
                 self.push("compose ");
                 for (i, e) in exprs.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.fmt_mod_expr(e);
                 }
             }
             ModExpr::Union(exprs) => {
                 self.push("union ");
                 for (i, e) in exprs.iter().enumerate() {
-                    if i > 0 { self.push(", "); }
+                    if i > 0 {
+                        self.push(", ");
+                    }
                     self.fmt_mod_expr(e);
                 }
             }
             ModExpr::HideEvents(events, inner) => {
-                self.push("hidee "); self.push(&events.join(", "));
-                self.push(" in "); self.fmt_mod_expr(inner);
+                self.push("hidee ");
+                self.push(&events.join(", "));
+                self.push(" in ");
+                self.fmt_mod_expr(inner);
             }
             ModExpr::HideInterfaces(ifaces, inner) => {
-                self.push("hidei "); self.push(&ifaces.join(", "));
-                self.push(" in "); self.fmt_mod_expr(inner);
+                self.push("hidei ");
+                self.push(&ifaces.join(", "));
+                self.push(" in ");
+                self.fmt_mod_expr(inner);
             }
             ModExpr::AssertMod(monitors, inner) => {
-                self.push("assert "); self.push(&monitors.join(", "));
-                self.push(" in "); self.fmt_mod_expr(inner);
+                self.push("assert ");
+                self.push(&monitors.join(", "));
+                self.push(" in ");
+                self.fmt_mod_expr(inner);
             }
             ModExpr::Rename(old, new, inner) => {
-                self.push("rename "); self.push(old);
-                self.push(" to "); self.push(new);
-                self.push(" in "); self.fmt_mod_expr(inner);
+                self.push("rename ");
+                self.push(old);
+                self.push(" to ");
+                self.push(new);
+                self.push(" in ");
+                self.fmt_mod_expr(inner);
             }
             ModExpr::MainMachine(machine, inner) => {
-                self.push("main "); self.push(machine);
-                self.push(" in "); self.fmt_mod_expr(inner);
+                self.push("main ");
+                self.push(machine);
+                self.push(" in ");
+                self.fmt_mod_expr(inner);
             }
         }
     }
@@ -1027,7 +1181,16 @@ impl Formatter {
 // ---- Helpers ----
 
 #[derive(PartialEq, Clone, Copy)]
-enum DeclKind { None, Type, Event, Machine, Spec, Fun, Module, Other }
+enum DeclKind {
+    None,
+    Type,
+    Event,
+    Machine,
+    Spec,
+    Fun,
+    Module,
+    Other,
+}
 
 fn decl_kind(decl: &TopDecl) -> DeclKind {
     match decl {
@@ -1037,7 +1200,9 @@ fn decl_kind(decl: &TopDecl) -> DeclKind {
         TopDecl::MachineDecl(_) => DeclKind::Machine,
         TopDecl::SpecMachineDecl(_) => DeclKind::Spec,
         TopDecl::FunDecl(_) => DeclKind::Fun,
-        TopDecl::ModuleDecl(_) | TopDecl::TestDecl(_) | TopDecl::ImplementationDecl(_) => DeclKind::Module,
+        TopDecl::ModuleDecl(_) | TopDecl::TestDecl(_) | TopDecl::ImplementationDecl(_) => {
+            DeclKind::Module
+        }
         TopDecl::GlobalParamDecl(_) => DeclKind::Other,
     }
 }

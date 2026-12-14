@@ -1,10 +1,10 @@
-use std::path::Path;
-
 fn compile_programs(source: &str) -> party::compiler::CompiledProgram {
     let tokens = party::compiler::lexer::lex(source).expect("lex");
     let mut parser = party::compiler::parser::Parser::new(tokens, source.to_string());
     let program = parser.parse_program().expect("parse");
-    party::compiler::CompiledProgram { programs: vec![program] }
+    party::compiler::CompiledProgram {
+        programs: vec![program],
+    }
 }
 
 #[test]
@@ -36,7 +36,8 @@ fn schedule_save_and_load_file() {
 
 #[test]
 fn replay_reproduces_assertion_failure() {
-    let program = compile_programs(r#"
+    let program = compile_programs(
+        r#"
         machine Main {
             start state S {
                 entry {
@@ -46,7 +47,8 @@ fn replay_reproduces_assertion_failure() {
                 }
             }
         }
-    "#);
+    "#,
+    );
 
     // Run until we find the bug, capturing the schedule
     let mut found_schedule = None;
@@ -70,7 +72,8 @@ fn replay_reproduces_assertion_failure() {
 
 #[test]
 fn replay_reproduces_same_trace() {
-    let program = compile_programs(r#"
+    let program = compile_programs(
+        r#"
         event E;
         machine Main {
             var x: int;
@@ -82,7 +85,8 @@ fn replay_reproduces_same_trace() {
                 on E do { assert x == 1 || x == 2; }
             }
         }
-    "#);
+    "#,
+    );
 
     // Run once, get schedule and trace
     let mut rt = party::checker::runtime::Runtime::new(&program.programs);
@@ -97,8 +101,13 @@ fn replay_reproduces_same_trace() {
     let trace2 = rt2.get_trace();
 
     // Traces should match
-    assert_eq!(trace1.len(), trace2.len(),
-        "replay trace length should match: {} vs {}", trace1.len(), trace2.len());
+    assert_eq!(
+        trace1.len(),
+        trace2.len(),
+        "replay trace length should match: {} vs {}",
+        trace1.len(),
+        trace2.len()
+    );
     for (i, (a, b)) in trace1.iter().zip(trace2.iter()).enumerate() {
         assert_eq!(a, b, "trace mismatch at step {i}");
     }
@@ -106,7 +115,8 @@ fn replay_reproduces_same_trace() {
 
 #[test]
 fn replay_deterministic_across_runs() {
-    let program = compile_programs(r#"
+    let program = compile_programs(
+        r#"
         event Ping: machine;
         event Pong;
         machine Main {
@@ -125,7 +135,8 @@ fn replay_deterministic_across_runs() {
                 on Ping do (payload: machine) { send payload, Pong; }
             }
         }
-    "#);
+    "#,
+    );
 
     // Get a schedule
     let mut rt = party::checker::runtime::Runtime::new(&program.programs);

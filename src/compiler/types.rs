@@ -129,7 +129,10 @@ impl PResolvedType {
 
     /// Is this a numeric type?
     pub fn is_numeric(&self) -> bool {
-        matches!(self.canonicalize(), PResolvedType::Int | PResolvedType::Float)
+        matches!(
+            self.canonicalize(),
+            PResolvedType::Int | PResolvedType::Float
+        )
     }
 
     /// Get the default value type representation.
@@ -158,7 +161,9 @@ impl fmt::Display for PResolvedType {
             PResolvedType::Tuple(ts) => {
                 write!(f, "(")?;
                 for (i, t) in ts.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{t}")?;
                 }
                 write!(f, ")")
@@ -166,7 +171,9 @@ impl fmt::Display for PResolvedType {
             PResolvedType::NamedTuple(fields) => {
                 write!(f, "(")?;
                 for (i, (name, ty)) in fields.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{name}: {ty}")?;
                 }
                 write!(f, ")")

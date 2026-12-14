@@ -111,7 +111,14 @@ fn main() {
         Command::Lint { path } => {
             run_compile(&path);
         }
-        Command::Verify { path, testcase, iterations, max_steps, strategy, replay } => {
+        Command::Verify {
+            path,
+            testcase,
+            iterations,
+            max_steps,
+            strategy,
+            replay,
+        } => {
             let program = run_compile(&path);
 
             // Discover test cases from the program
@@ -121,8 +128,7 @@ fn main() {
             if test_cases.is_empty() {
                 println!(".. Checking {}", path.display());
             } else if test_cases.len() == 1 || testcase.is_some() {
-                let tc_name = testcase.as_deref()
-                    .unwrap_or_else(|| &test_cases[0]);
+                let tc_name = testcase.as_deref().unwrap_or_else(|| &test_cases[0]);
                 println!(".. Checking test case: {tc_name}");
             } else {
                 // Multiple test cases, no specific one selected
@@ -135,14 +141,17 @@ fn main() {
                 for tc in &test_cases {
                     println!("  {tc}");
                 }
-                    std::process::exit(1);
+                std::process::exit(1);
             }
 
             let start = Instant::now();
             let result = if let Some(ref replay_path) = replay {
                 println!("Replaying schedule from {} ...", replay_path.display());
-                let schedule = party::checker::trace::Schedule::load(replay_path)
-                    .unwrap_or_else(|e| { eprintln!("Error loading schedule: {e}"); std::process::exit(1); });
+                let schedule =
+                    party::checker::trace::Schedule::load(replay_path).unwrap_or_else(|e| {
+                        eprintln!("Error loading schedule: {e}");
+                        std::process::exit(1);
+                    });
                 let mut rt = party::checker::runtime::Runtime::new(&program.programs);
                 rt.set_schedule(schedule);
                 let run_result = rt.run();
@@ -154,11 +163,16 @@ fn main() {
                 }
             } else {
                 println!("Starting model checking ...");
-                println!("  Strategy: {strategy}, Iterations: {iterations}, Max steps: {max_steps}");
+                println!(
+                    "  Strategy: {strategy}, Iterations: {iterations}, Max steps: {max_steps}"
+                );
                 party::checker::check_with_trace(&program)
             };
             let elapsed = start.elapsed();
-            println!("... Model checking completed in {:.2}s", elapsed.as_secs_f64());
+            println!(
+                "... Model checking completed in {:.2}s",
+                elapsed.as_secs_f64()
+            );
             if result.ok {
                 println!("... Found 0 bugs.");
             } else {
@@ -171,9 +185,12 @@ fn main() {
                     eprintln!();
                     let trace_len = result.trace.len();
                     let show = 30;
-                    let start_idx = if trace_len > show { trace_len - show } else { 0 };
-                    eprintln!("=== Counterexample Trace (last {} of {} steps) ===",
-                        trace_len - start_idx, trace_len);
+                    let start_idx = trace_len.saturating_sub(show);
+                    eprintln!(
+                        "=== Counterexample Trace (last {} of {} steps) ===",
+                        trace_len - start_idx,
+                        trace_len
+                    );
                     if start_idx > 0 {
                         eprintln!("  ... ({start_idx} earlier steps omitted)");
                     }
@@ -183,15 +200,19 @@ fn main() {
                     eprintln!("=== End Trace ===");
                 }
                 // Save schedule for replay (skip if already replaying)
-                if replay.is_none() {
-                    if let Some(ref sched) = result.schedule {
-                        let sched_path = path.with_extension("prun");
-                        if let Err(e) = sched.save(&sched_path) {
-                            eprintln!("Warning: could not save schedule: {e}");
-                        } else {
-                            eprintln!("Schedule saved to: {}", sched_path.display());
-                            eprintln!("Replay with: party verify {} --replay {}", path.display(), sched_path.display());
-                        }
+                if replay.is_none()
+                    && let Some(ref sched) = result.schedule
+                {
+                    let sched_path = path.with_extension("prun");
+                    if let Err(e) = sched.save(&sched_path) {
+                        eprintln!("Warning: could not save schedule: {e}");
+                    } else {
+                        eprintln!("Schedule saved to: {}", sched_path.display());
+                        eprintln!(
+                            "Replay with: party verify {} --replay {}",
+                            path.display(),
+                            sched_path.display()
+                        );
                     }
                 }
                 println!("{SEPARATOR}");

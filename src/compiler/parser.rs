@@ -93,10 +93,7 @@ impl Parser {
                 let tok = self.advance();
                 Ok((self.slice_at(tok.span).to_string(), tok.span))
             }
-            _ => Err(self.error(format!(
-                "expected identifier, got {}",
-                self.current_desc()
-            ))),
+            _ => Err(self.error(format!("expected identifier, got {}", self.current_desc()))),
         }
     }
 
@@ -166,9 +163,15 @@ impl Parser {
             Some(Token::Implementation) => self.parse_implementation_decl(),
             Some(Token::Param) => self.parse_global_param_decl(),
             // Skip PVerifier-only declarations
-            Some(Token::Invariant | Token::Axiom | Token::InitCondition | Token::Proof | Token::Lemma | Token::Theorem | Token::Pure) => {
-                self.skip_pverifier_decl()
-            }
+            Some(
+                Token::Invariant
+                | Token::Axiom
+                | Token::InitCondition
+                | Token::Proof
+                | Token::Lemma
+                | Token::Theorem
+                | Token::Pure,
+            ) => self.skip_pverifier_decl(),
             _ => Err(self.error(format!(
                 "expected top-level declaration, got {}",
                 self.current_desc()
@@ -536,7 +539,10 @@ impl Parser {
                 creates,
                 span: self.span_from(start),
             })
-        } else if self.peek() == Some(&Token::Return) || self.peek() == Some(&Token::Requires) || self.peek() == Some(&Token::Ensures) {
+        } else if self.peek() == Some(&Token::Return)
+            || self.peek() == Some(&Token::Requires)
+            || self.peek() == Some(&Token::Ensures)
+        {
             // PVerifier foreign fun with return/requires/ensures
             while self.peek() != Some(&Token::Semi) && !self.at_end() {
                 self.advance();
@@ -1195,10 +1201,7 @@ impl Parser {
                 // Could be: assignment, insert, remove, or function call
                 self.parse_iden_leading_stmt(start)
             }
-            _ => Err(self.error(format!(
-                "expected statement, got {}",
-                self.current_desc()
-            ))),
+            _ => Err(self.error(format!("expected statement, got {}", self.current_desc()))),
         }
     }
 
@@ -1291,9 +1294,10 @@ impl Parser {
             if self.try_consume(&Token::Dot).is_some() {
                 if let Some(Token::IntLiteral) = self.peek() {
                     let tok = self.advance();
-                    let idx: usize = self.slice_at(tok.span).parse().map_err(|_| {
-                        self.error("invalid tuple index".to_string())
-                    })?;
+                    let idx: usize = self
+                        .slice_at(tok.span)
+                        .parse()
+                        .map_err(|_| self.error("invalid tuple index".to_string()))?;
                     lv = LValue::TupleField(Box::new(lv), idx, self.span_from(start));
                 } else {
                     let (field, _) = self.expect_iden()?;
@@ -1392,14 +1396,14 @@ impl Parser {
                 // Field access: .iden or .int
                 if let Some(Token::IntLiteral) = self.peek() {
                     let tok = self.advance();
-                    let idx: usize = self.slice_at(tok.span).parse().map_err(|_| {
-                        self.error("invalid tuple index".to_string())
-                    })?;
+                    let idx: usize = self
+                        .slice_at(tok.span)
+                        .parse()
+                        .map_err(|_| self.error("invalid tuple index".to_string()))?;
                     expr = Expr::TupleAccess(Box::new(expr), idx, self.span_from(start));
                 } else {
                     let (field, _) = self.expect_iden()?;
-                    expr =
-                        Expr::NamedTupleAccess(Box::new(expr), field, self.span_from(start));
+                    expr = Expr::NamedTupleAccess(Box::new(expr), field, self.span_from(start));
                 }
             } else if self.try_consume(&Token::LBrack).is_some() {
                 let index = self.parse_expr(0)?;
@@ -1419,7 +1423,9 @@ impl Parser {
             Some(Token::IntLiteral) => {
                 let tok = self.advance();
                 // Check for float literal: IntLiteral DOT IntLiteral
-                if self.peek() == Some(&Token::Dot) && matches!(self.lookahead(1), Some(Token::IntLiteral)) {
+                if self.peek() == Some(&Token::Dot)
+                    && matches!(self.lookahead(1), Some(Token::IntLiteral))
+                {
                     let int_str = self.slice_at(tok.span).to_string();
                     self.advance(); // consume DOT
                     let frac_tok = self.advance();
@@ -1608,10 +1614,7 @@ impl Parser {
                 let val = (base as f64) * 10f64.powi(exp as i32);
                 Ok(Expr::FloatLit(val, self.span_from(start)))
             }
-            _ => Err(self.error(format!(
-                "expected expression, got {}",
-                self.current_desc()
-            ))),
+            _ => Err(self.error(format!("expected expression, got {}", self.current_desc()))),
         }
     }
 
@@ -1817,7 +1820,9 @@ impl Parser {
             let n_tok = self.advance();
             let n_val = self.int_literal_value(n_tok.span)?;
             if n_val < 1 {
-                return Err(self.error(format!("invalid wise coverage value: {n_val} (must be >= 1)")));
+                return Err(self.error(format!(
+                    "invalid wise coverage value: {n_val} (must be >= 1)"
+                )));
             }
             self.advance(); // wise
             self.expect(&Token::RParen)?;
@@ -2060,7 +2065,10 @@ mod tests {
             }
         }
 
-        assert!(count > 250, "should find 250+ non-StaticError .p files, found {count}");
+        assert!(
+            count > 250,
+            "should find 250+ non-StaticError .p files, found {count}"
+        );
         if !failures.is_empty() {
             panic!(
                 "{} of {count} files failed to parse:\n{}",
