@@ -35,6 +35,25 @@ impl Parser {
         &self.source[span.start..span.end]
     }
 
+    /// Value of an integer literal token. As in P, integer literals are 32-bit
+    /// (a sign is a separate token), so a larger one is a located error rather
+    /// than a substituted value, which `party format` would write back.
+    fn int_literal_value(&self, span: Span) -> Result<i64, ParseError> {
+        let text = self.slice_at(span);
+        text.parse::<i32>().map(i64::from).map_err(|_| ParseError {
+            message: format!("value '{text}' is out of range for type 'int'"),
+            span,
+        })
+    }
+
+    /// Value of a float literal assembled from its digit tokens.
+    fn float_literal_value(&self, text: &str, span: Span) -> Result<f64, ParseError> {
+        text.parse::<f64>().map_err(|_| ParseError {
+            message: format!("malformed float literal '{text}'"),
+            span,
+        })
+    }
+
     // ---- Basic helpers ----
 
     fn peek(&self) -> Option<&Token> {
@@ -1405,10 +1424,11 @@ impl Parser {
                     self.advance(); // consume DOT
                     let frac_tok = self.advance();
                     let frac_str = self.slice_at(frac_tok.span).to_string();
-                    let val: f64 = format!("{int_str}.{frac_str}").parse().unwrap_or(0.0);
-                    Ok(Expr::FloatLit(val, self.span_from(start)))
+                    let span = self.span_from(start);
+                    let val = self.float_literal_value(&format!("{int_str}.{frac_str}"), span)?;
+                    Ok(Expr::FloatLit(val, span))
                 } else {
-                    let val: i64 = self.slice_at(tok.span).parse().unwrap_or(0);
+                    let val = self.int_literal_value(tok.span)?;
                     Ok(Expr::IntLit(val, self.span_from(start)))
                 }
             }
@@ -1570,21 +1590,22 @@ impl Parser {
                 // Float literal with leading dot: .123
                 self.advance(); // consume DOT
                 let frac_tok = self.advance();
-                let frac_part = self.slice_at(frac_tok.span);
-                let val: f64 = format!("0.{frac_part}").parse().unwrap_or(0.0);
-                Ok(Expr::FloatLit(val, self.span_from(start)))
+                let text = format!("0.{}", self.slice_at(frac_tok.span));
+                let span = self.span_from(start);
+                let val = self.float_literal_value(&text, span)?;
+                Ok(Expr::FloatLit(val, span))
             }
             Some(Token::Float) => {
                 // float(base, exp) syntax
                 self.advance();
                 self.expect(&Token::LParen)?;
-                let base_tok = self.advance();
-                let base: i64 = self.slice_at(base_tok.span).parse().unwrap_or(0);
+                let base_span = self.expect(&Token::IntLiteral)?;
+                let base = self.int_literal_value(base_span)?;
                 self.expect(&Token::Comma)?;
-                let exp_tok = self.advance();
-                let exp: i32 = self.slice_at(exp_tok.span).parse().unwrap_or(0);
+                let exp_span = self.expect(&Token::IntLiteral)?;
+                let exp = self.int_literal_value(exp_span)?;
                 self.expect(&Token::RParen)?;
-                let val = (base as f64) * 10f64.powi(exp);
+                let val = (base as f64) * 10f64.powi(exp as i32);
                 Ok(Expr::FloatLit(val, self.span_from(start)))
             }
             _ => Err(self.error(format!(
@@ -1637,7 +1658,7 @@ impl Parser {
         match self.peek() {
             Some(Token::IntLiteral) => {
                 let tok = self.advance();
-                let val: i64 = self.slice_at(tok.span).parse().unwrap_or(0);
+                let val = self.int_literal_value(tok.span)?;
                 Ok((val, tok.span))
             }
             Some(Token::Sub) => {
@@ -1646,7 +1667,7 @@ impl Parser {
                 if tok.kind != Token::IntLiteral {
                     return Err(self.error("expected integer literal".to_string()));
                 }
-                let val: i64 = self.slice_at(tok.span).parse::<i64>().unwrap_or(0);
+                let val = self.int_literal_value(tok.span)?;
                 Ok((-val, tok.span))
             }
             _ => Err(self.error(format!(
@@ -1794,7 +1815,7 @@ impl Parser {
         {
             self.advance(); // (
             let n_tok = self.advance();
-            let n_val: i64 = self.slice_at(n_tok.span).parse().unwrap_or(0);
+            let n_val = self.int_literal_value(n_tok.span)?;
             if n_val < 1 {
                 return Err(self.error(format!("invalid wise coverage value: {n_val} (must be >= 1)")));
             }
@@ -2010,6 +2031,9 @@ mod tests {
         assert_eq!(prog.decls.len(), 2);
     }
 
+    /// `scenario` declarations (upstream P #985).
+    const NOT_YET_SUPPORTED: &[&str] = &["ScenarioCoverageBasic"];
+
     #[test]
     fn parse_all_correct_and_dynamic_error_testdata() {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
@@ -2021,6 +2045,11 @@ mod tests {
                 let path_str = entry.to_string_lossy();
                 // Skip StaticError files — many have intentional parse errors
                 if path_str.contains("StaticError") {
+                    continue;
+                }
+                // Upstream tests of syntax Party does not support yet, each also
+                // an ignored test in tests/regression.rs
+                if NOT_YET_SUPPORTED.iter().any(|name| path_str.contains(name)) {
                     continue;
                 }
                 count += 1;

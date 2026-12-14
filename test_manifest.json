@@ -1,9 +1,9 @@
 {
   "description": "P language regression test suite - extracted for Rust reimplementation",
-  "total_tests": 424,
+  "total_tests": 436,
   "outcomes": {
-    "correct": 147,
-    "static_error": 137,
+    "correct": 148,
+    "static_error": 148,
     "dynamic_error": 140
   },
   "parametric_test_cases": [
@@ -461,6 +461,13 @@
       "feature": "Feature1SMLevelDecls",
       "expected_outcome": "correct",
       "name": "PingPong"
+    },
+    {
+      "path": "testdata/Feature1SMLevelDecls/Correct/ScenarioCoverageBasic/ScenarioCoverageBasic.p",
+      "original_path": "Tst/RegressionTests/Feature1SMLevelDecls/Correct/ScenarioCoverageBasic/ScenarioCoverageBasic.p",
+      "feature": "Feature1SMLevelDecls",
+      "expected_outcome": "correct",
+      "name": "ScenarioCoverageBasic"
     },
     {
       "path": "testdata/Feature1SMLevelDecls/Correct/StaticFunctions/staticfunctions.p",
@@ -1674,6 +1681,13 @@
       "name": "tooManyChoicesSet"
     },
     {
+      "path": "testdata/Feature3Exprs/StaticError/CtorArgErrors/CtorArgErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/CtorArgErrors/CtorArgErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "CtorArgErrors"
+    },
+    {
       "path": "testdata/Feature3Exprs/StaticError/ExprsOperators/ExprOperators.p",
       "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/ExprsOperators/ExprOperators.p",
       "feature": "Feature3Exprs",
@@ -1681,11 +1695,39 @@
       "name": "ExprsOperators"
     },
     {
+      "path": "testdata/Feature3Exprs/StaticError/ForeachBodyErrors/ForeachBodyErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/ForeachBodyErrors/ForeachBodyErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "ForeachBodyErrors"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/FunCallArgErrors/FunCallArgErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/FunCallArgErrors/FunCallArgErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "FunCallArgErrors"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/GotoRecoveryErrors/GotoRecoveryErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/GotoRecoveryErrors/GotoRecoveryErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "GotoRecoveryErrors"
+    },
+    {
       "path": "testdata/Feature3Exprs/StaticError/InOperator/InOperator.p",
       "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/InOperator/InOperator.p",
       "feature": "Feature3Exprs",
       "expected_outcome": "static_error",
       "name": "InOperator"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/IntLiteralOutOfRange/IntLiteralOutOfRange.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/IntLiteralOutOfRange/IntLiteralOutOfRange.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "IntLiteralOutOfRange"
     },
     {
       "path": "testdata/Feature3Exprs/StaticError/MachineFieldAccess/MachineFieldAccess.p",
@@ -1714,6 +1756,48 @@
       "feature": "Feature3Exprs",
       "expected_outcome": "static_error",
       "name": "ModExpr1"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/MultiFunctionPerMachine/MultiFunctionPerMachine.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/MultiFunctionPerMachine/MultiFunctionPerMachine.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "MultiFunctionPerMachine"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/MultiMachineErrors/MultiMachineErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/MultiMachineErrors/MultiMachineErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "MultiMachineErrors"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/MultipleErrors/MultipleErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/MultipleErrors/MultipleErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "MultipleErrors"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/NestedExprErrors/NestedExprErrors.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/NestedExprErrors/NestedExprErrors.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "NestedExprErrors"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/SpecReceiveBodyError/SpecReceiveBodyError.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/SpecReceiveBodyError/SpecReceiveBodyError.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "SpecReceiveBodyError"
+    },
+    {
+      "path": "testdata/Feature3Exprs/StaticError/TupleIndexOutOfRange/TupleIndexOutOfRange.p",
+      "original_path": "Tst/RegressionTests/Feature3Exprs/StaticError/TupleIndexOutOfRange/TupleIndexOutOfRange.p",
+      "feature": "Feature3Exprs",
+      "expected_outcome": "static_error",
+      "name": "TupleIndexOutOfRange"
     },
     {
       "path": "testdata/Feature3Exprs/StaticError/choose3/choose3.p",
