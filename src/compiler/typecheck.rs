@@ -41,6 +41,7 @@ struct MachineInfo {
 #[allow(dead_code)]
 struct StateHandlerInfo {
     entry_param_type: Option<PResolvedType>,
+    entry: EntryDecl,
     handlers: Vec<(String, HandlerKind)>, // event name -> kind
     deferred: Vec<String>,
     ignored: Vec<String>,
@@ -52,6 +53,16 @@ struct StateHandlerInfo {
 enum HandlerKind {
     Do,
     Goto(String),
+}
+
+/// What a state's entry takes, kept unresolved until bodies are checked, when
+/// typedefs and global functions declared later (or in another file) are known.
+#[derive(Debug, Clone)]
+enum EntryDecl {
+    /// No entry function: the anonymous handler's parameter type, if any.
+    Inline(Option<PType>),
+    /// An entry naming a function.
+    Named(String),
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +101,9 @@ struct TypeChecker<'a> {
     global_params: HashMap<String, PResolvedType>,
     /// Global function ASTs for purity analysis.
     global_funs_ast: HashMap<String, FunDecl>,
+    /// Machine method ASTs, keyed `Machine::name`: with `global_funs_ast`,
+    /// what a call or a named entry resolves to.
+    machine_funs_ast: HashMap<String, FunDecl>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -107,6 +121,7 @@ impl<'a> TypeChecker<'a> {
             event_sets: HashMap::new(),
             global_params: HashMap::new(),
             global_funs_ast: HashMap::new(),
+            machine_funs_ast: HashMap::new(),
         };
 
         // Built-in events
@@ -118,6 +133,12 @@ impl<'a> TypeChecker<'a> {
 
     fn err(&mut self, msg: impl Into<String>, span: Span) {
         self.errors.push(CompileError::from_offset(msg, self.source, span.start));
+    }
+
+    /// The spec monitor whose code `ctx` is cannot `action`.
+    fn err_in_spec(&mut self, ctx: &FnContext, action: &str, span: Span) {
+        let machine = ctx.machine.as_deref().unwrap_or_default();
+        self.err(format!("spec machine '{machine}' cannot {action}"), span);
     }
 
     fn check(&mut self, programs: &[Program]) -> Result<(), Vec<CompileError>> {
@@ -334,8 +355,9 @@ impl<'a> TypeChecker<'a> {
             self.register_function(fun, Some(&m.name));
             let finfo = self.functions.get(&fun.name).cloned();
             if let Some(fi) = finfo {
-                self.functions.insert(qualified, fi);
+                self.functions.insert(qualified.clone(), fi);
             }
+            self.machine_funs_ast.insert(qualified, fun.clone());
         }
 
         // Now build state handler info (after functions are registered)
@@ -360,6 +382,7 @@ impl<'a> TypeChecker<'a> {
     fn build_state_handler_info(&mut self, state: &StateDecl, machine: &str) -> StateHandlerInfo {
         let mut info = StateHandlerInfo {
             entry_param_type: None,
+            entry: EntryDecl::Inline(None),
             handlers: Vec::new(),
             deferred: Vec::new(),
             ignored: Vec::new(),
@@ -374,9 +397,11 @@ impl<'a> TypeChecker<'a> {
                         if let Some(param) = &handler.param {
                             info.entry_param_type = Some(self.resolve_type(&param.ty));
                         }
+                        info.entry = EntryDecl::Inline(handler.param.as_ref().map(|p| p.ty.clone()));
                     }
                     // Also check named entry function's parameter
                     if let Some(fun_name) = &ee.fun_name {
+                        info.entry = EntryDecl::Named(fun_name.clone());
                         if let Some(fi) = self.functions.get(fun_name) {
                             if let Some((_, ty)) = fi.params.first() {
                                 info.entry_param_type = Some(ty.clone());
@@ -1157,7 +1182,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::CtorStmt { interface, args, span } => {
                 if ctx.is_spec {
-                    self.err("spec machine cannot create machines", *span);
+                    self.err_in_spec(ctx, "create machines", *span);
                 }
                 let mut arg_types = Vec::new();
                 for arg in args {
@@ -1166,6 +1191,7 @@ impl<'a> TypeChecker<'a> {
                 // Check interface exists
                 if !self.interfaces.contains_key(interface) && !self.machines.contains_key(interface) {
                     self.err(format!("unknown machine/interface '{interface}'"), *span);
+                    return; // as in P, no payload check against a missing declaration
                 }
                 // Cannot create spec machines
                 if let Some(m) = self.machines.get(interface) {
@@ -1196,11 +1222,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Stmt::FunCall { name, args, span } => {
-                for arg in args {
-                    self.infer_expr_type(arg, ctx, locals);
-                }
+                let arg_types: Vec<PResolvedType> =
+                    args.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
                 if !self.functions.contains_key(name) && !self.enum_elements.contains_key(name) {
                     self.err(format!("undefined function '{name}'"), *span);
+                } else if let Some(params) = self.callee_params(name, ctx.machine.as_deref()) {
+                    self.check_call_args(name, &params, &arg_types, *span);
                 }
             }
             Stmt::Raise { event, args, span } => {
@@ -1237,7 +1264,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::Send { target, event, args, span } => {
                 if ctx.is_spec {
-                    self.err("spec machine cannot send events", *span);
+                    self.err_in_spec(ctx, "send events", *span);
                 }
                 // Check for sending null event
                 if matches!(event, Expr::NullLit(_)) || matches!(event, Expr::Iden(n, _) if n == "null") {
@@ -1276,7 +1303,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::Announce { event, args, span } => {
                 if ctx.is_spec {
-                    self.err("spec machine cannot announce events", *span);
+                    self.err_in_spec(ctx, "announce events", *span);
                 }
                 self.infer_expr_type(event, ctx, locals);
                 for arg in args {
@@ -1287,37 +1314,39 @@ impl<'a> TypeChecker<'a> {
                 if ctx.is_exit {
                     self.err("cannot use goto in exit handler", *span);
                 }
-                // Validate state exists and check payload
+                // As in P: a missing state is reported before the payload's own
+                // errors, a payload that does not fit the state's entry after them.
+                let mut entry = None;
                 if let Some(machine_name) = &ctx.machine {
-                    let machine_info = self.machines.get(machine_name).cloned();
-                    if let Some(machine) = machine_info {
-                        if !machine.states.contains(state) {
+                    if let Some(machine) = self.machines.get(machine_name) {
+                        if machine.states.contains(state) {
+                            entry = machine.state_handlers.get(state).map(|sh| sh.entry.clone());
+                        } else {
                             self.err(
                                 format!("undefined state '{state}' in machine '{machine_name}'"),
                                 *span,
                             );
                         }
-                        // Check payload matches target state's entry parameter
-                        if let Some(sh) = machine.state_handlers.get(state) {
-                            if let Some(ref expected) = sh.entry_param_type {
-                                if payload.is_empty() {
-                                    self.err(format!(
-                                        "goto '{state}' requires payload of type {expected}"
-                                    ), *span);
-                                }
-                            }
-                        }
                     }
                 }
-                for arg in payload {
-                    self.infer_expr_type(arg, ctx, locals);
+                let payload_types: Vec<PResolvedType> =
+                    payload.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
+                if let (Some(machine_name), Some(entry)) = (&ctx.machine, entry) {
+                    if let Some(params) = self.entry_param_types(machine_name, &entry) {
+                        self.check_goto_payload(state, params.first(), &payload_types, *span);
+                    }
                 }
             }
             Stmt::Receive { cases, span } => {
                 if ctx.is_spec {
-                    self.err("spec machine cannot use receive", *span);
+                    self.err_in_spec(ctx, "use receive", *span);
                 }
                 for case in cases {
+                    for event in &case.events {
+                        if !self.events.contains_key(event) {
+                            self.err(format!("unknown event '{event}' in receive case"), case.span);
+                        }
+                    }
                     if let Some(param) = &case.handler.param {
                         let mut case_locals = locals.clone();
                         case_locals.insert(param.name.clone(), self.resolve_type(&param.ty));
@@ -1329,6 +1358,89 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Stmt::NoStmt(_) => {}
+        }
+    }
+
+    // ---- Calls and goto payloads ----
+
+    /// Parameters of the function a call to `name` from `machine` resolves to,
+    /// as in P: the machine's own method, else the global function. Types are
+    /// resolved now, when typedefs declared later or in another file are known.
+    /// Any other function Party accepts by name keeps its registered signature.
+    fn callee_params(&self, name: &str, machine: Option<&str>) -> Option<Vec<(String, PResolvedType)>> {
+        let decl = machine
+            .and_then(|m| self.machine_funs_ast.get(&format!("{m}::{name}")))
+            .or_else(|| self.global_funs_ast.get(name));
+        match decl {
+            Some(f) => Some(f.params.iter().map(|p| (p.name.clone(), self.resolve_type(&p.ty))).collect()),
+            None => self.functions.get(name).map(|fi| fi.params.clone()),
+        }
+    }
+
+    /// Parameter types of a state's entry in `machine`, resolved now. None when
+    /// it names an unknown function, which is reported elsewhere.
+    fn entry_param_types(&self, machine: &str, entry: &EntryDecl) -> Option<Vec<PResolvedType>> {
+        match entry {
+            EntryDecl::Inline(param) => Some(param.iter().map(|ty| self.resolve_type(ty)).collect()),
+            EntryDecl::Named(fun) => self
+                .callee_params(fun, Some(machine))
+                .map(|params| params.into_iter().map(|(_, ty)| ty).collect()),
+        }
+    }
+
+    /// As P checks a call: the argument count first, then each argument's type.
+    fn check_call_args(
+        &mut self,
+        name: &str,
+        params: &[(String, PResolvedType)],
+        arg_types: &[PResolvedType],
+        span: Span,
+    ) {
+        if params.len() != arg_types.len() {
+            self.err(
+                format!("function '{name}' expects {} arguments, got {}", params.len(), arg_types.len()),
+                span,
+            );
+            return;
+        }
+        for ((param, expected), actual) in params.iter().zip(arg_types) {
+            if can_check_argument(expected, actual) && !expected.is_assignable_from(actual) {
+                self.err(
+                    format!("function '{name}' argument '{param}' type mismatch: expected {expected}, got {actual}"),
+                    span,
+                );
+            }
+        }
+    }
+
+    /// An entry takes at most one parameter, so a goto passes exactly one value
+    /// to a state whose entry has a parameter, and none to any other state.
+    fn check_goto_payload(
+        &mut self,
+        state: &str,
+        expected: Option<&PResolvedType>,
+        payload_types: &[PResolvedType],
+        span: Span,
+    ) {
+        match (expected, payload_types) {
+            (None, []) => {}
+            (None, _) => {
+                self.err(format!("goto '{state}' provides a payload but the state's entry takes none"), span);
+            }
+            (Some(expected), []) => {
+                self.err(format!("goto '{state}' requires payload of type {expected}"), span);
+            }
+            (Some(expected), [actual]) => {
+                if can_check_argument(expected, actual) && !expected.is_assignable_from(actual) {
+                    self.err(format!("goto '{state}' payload type mismatch: expected {expected}, got {actual}"), span);
+                }
+            }
+            (Some(expected), values) => {
+                self.err(
+                    format!("goto '{state}' takes one payload of type {expected}, got {} values", values.len()),
+                    span,
+                );
+            }
         }
     }
 
@@ -1491,7 +1603,7 @@ impl<'a> TypeChecker<'a> {
 
             Expr::New(interface, args, span) => {
                 if ctx.is_spec {
-                    self.err("spec machine cannot create machines", *span);
+                    self.err_in_spec(ctx, "create machines", *span);
                 }
                 // Cannot create spec machines
                 if let Some(m) = self.machines.get(interface) {
@@ -1502,6 +1614,12 @@ impl<'a> TypeChecker<'a> {
                 let mut new_arg_types = Vec::new();
                 for arg in args {
                     new_arg_types.push(self.infer_expr_type(arg, ctx, locals));
+                }
+                if !self.interfaces.contains_key(interface) && !self.machines.contains_key(interface) {
+                    // As in P: after the arguments' own errors, and with no payload
+                    // check or assignment check against a missing declaration.
+                    self.err(format!("unknown machine/interface '{interface}'"), *span);
+                    return PResolvedType::Any;
                 }
                 // Check payload matches machine entry parameter
                 let expected = self.interfaces.get(interface).and_then(|p| p.clone());
@@ -1521,31 +1639,18 @@ impl<'a> TypeChecker<'a> {
                     _ => {}
                 }
                 // Return the interface/machine type so it can be assigned to typed variables
-                if self.interfaces.contains_key(interface) || self.machines.contains_key(interface) {
-                    PResolvedType::Permission(interface.clone())
-                } else {
-                    PResolvedType::Machine
-                }
+                PResolvedType::Permission(interface.clone())
             }
 
             Expr::FunCall(name, args, span) => {
-                for arg in args {
-                    self.infer_expr_type(arg, ctx, locals);
+                let arg_types: Vec<PResolvedType> =
+                    args.iter().map(|arg| self.infer_expr_type(arg, ctx, locals)).collect();
+                if let Some(params) = self.callee_params(name, ctx.machine.as_deref()) {
+                    self.check_call_args(name, &params, &arg_types, *span);
                 }
 
                 // Check if it's a known function
                 if let Some(finfo) = self.functions.get(name).cloned() {
-                    // Check argument count
-                    if args.len() != finfo.params.len() {
-                        self.err(
-                            format!(
-                                "function '{name}' expects {} arguments, got {}",
-                                finfo.params.len(),
-                                args.len()
-                            ),
-                            *span,
-                        );
-                    }
                     finfo.ret_type.unwrap_or(PResolvedType::Void)
                 } else if self.enum_elements.contains_key(name) {
                     // Enum element used as function — this is actually a function call
@@ -1846,7 +1951,7 @@ impl<'a> TypeChecker<'a> {
                     if is_spec {
                         for f in &m.body.funs {
                             if let Some(body) = &f.body {
-                                self.check_spec_purity(body, &m.name, &f.name);
+                                self.check_spec_purity(body, &m.name, &f.name, &mut Vec::new());
                             }
                         }
                         for state in &m.body.states {
@@ -1854,12 +1959,12 @@ impl<'a> TypeChecker<'a> {
                                 match item {
                                     StateBodyItem::Entry(ee) => {
                                         if let Some(h) = &ee.anon_handler {
-                                            self.check_spec_purity(&h.body, &m.name, &state.name);
+                                            self.check_spec_purity(&h.body, &m.name, &state.name, &mut Vec::new());
                                         }
                                     }
                                     StateBodyItem::OnEventDoAction(on) => {
                                         if let Some(h) = &on.anon_handler {
-                                            self.check_spec_purity(&h.body, &m.name, &state.name);
+                                            self.check_spec_purity(&h.body, &m.name, &state.name, &mut Vec::new());
                                         }
                                     }
                                     _ => {}
@@ -1929,33 +2034,39 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_spec_purity(&mut self, body: &FunctionBody, machine: &str, context: &str) {
+    fn check_spec_purity(&mut self, body: &FunctionBody, machine: &str, context: &str, calls: &mut Vec<String>) {
         for stmt in &body.stmts {
-            self.check_spec_stmt(stmt, machine, context);
+            self.check_spec_stmt(stmt, machine, context, calls);
         }
     }
 
-    fn check_spec_stmt(&mut self, stmt: &Stmt, machine: &str, context: &str) {
+    /// `calls` is the chain of global functions through which `stmt` is reached.
+    /// Phase 4 already reports a send, new, announce or receive written in the
+    /// monitor itself (exit handlers included), so this pass reports one only
+    /// when it is reached through a call, since Phase 4 checks a global function
+    /// as an ordinary one. A function already in the chain is not entered again,
+    /// so recursion ends.
+    fn check_spec_stmt(&mut self, stmt: &Stmt, machine: &str, context: &str, calls: &mut Vec<String>) {
         match stmt {
-            Stmt::Send { span, .. } => {
+            Stmt::Send { span, .. } if !calls.is_empty() => {
                 self.err(
                     format!("spec machine '{machine}' cannot send events (in {context})"),
                     *span,
                 );
             }
-            Stmt::CtorStmt { span, .. } => {
+            Stmt::CtorStmt { span, .. } if !calls.is_empty() => {
                 self.err(
                     format!("spec machine '{machine}' cannot create machines (in {context})"),
                     *span,
                 );
             }
-            Stmt::Announce { span, .. } => {
+            Stmt::Announce { span, .. } if !calls.is_empty() => {
                 self.err(
                     format!("spec machine '{machine}' cannot announce events (in {context})"),
                     *span,
                 );
             }
-            Stmt::Receive { span, .. } => {
+            Stmt::Receive { span, .. } if !calls.is_empty() => {
                 self.err(
                     format!("spec machine '{machine}' cannot use receive (in {context})"),
                     *span,
@@ -1963,7 +2074,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::Compound(stmts, _) => {
                 for s in stmts {
-                    self.check_spec_stmt(s, machine, context);
+                    self.check_spec_stmt(s, machine, context, calls);
                 }
             }
             Stmt::If { cond, then_branch, else_branch, span } => {
@@ -1974,19 +2085,22 @@ impl<'a> TypeChecker<'a> {
                         *span,
                     );
                 }
-                self.check_spec_stmt(then_branch, machine, context);
+                self.check_spec_stmt(then_branch, machine, context, calls);
                 if let Some(eb) = else_branch {
-                    self.check_spec_stmt(eb, machine, context);
+                    self.check_spec_stmt(eb, machine, context, calls);
                 }
             }
             Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
-                self.check_spec_stmt(body, machine, context);
+                self.check_spec_stmt(body, machine, context, calls);
             }
-            Stmt::FunCall { name, span: _, .. } => {
+            Stmt::FunCall { name, span: _, .. } if !calls.contains(name) => {
                 // Check if the called function contains forbidden operations
                 if let Some(fun) = self.global_funs_ast.get(name).cloned() {
                     if let Some(body) = &fun.body {
-                        self.check_spec_purity(body, machine, &format!("function '{name}' called from {context}"));
+                        calls.push(name.clone());
+                        let context = format!("function '{name}' called from {context}");
+                        self.check_spec_purity(body, machine, &context, calls);
+                        calls.pop();
                     }
                 }
             }
@@ -2003,6 +2117,30 @@ impl<'a> TypeChecker<'a> {
             _ => false,
         }
     }
+}
+
+/// Whether an argument of type `actual` can be judged against a parameter of
+/// type `expected`: not when either mentions a name left unresolved
+/// (`Foreign`), nor when the argument's type is unknown here, `Any` (which
+/// also marks an expression that already failed to check, as P skips its error
+/// type) or `Void`. That way one mistake is reported once.
+fn can_check_argument(expected: &PResolvedType, actual: &PResolvedType) -> bool {
+    !mentions(expected, &|t| matches!(t, PResolvedType::Foreign(_)))
+        && !mentions(actual, &|t| {
+            matches!(t, PResolvedType::Any | PResolvedType::Void | PResolvedType::Foreign(_))
+        })
+}
+
+/// Whether `ty`, or a type inside it, satisfies `pred`.
+fn mentions(ty: &PResolvedType, pred: &dyn Fn(&PResolvedType) -> bool) -> bool {
+    pred(ty)
+        || match ty {
+            PResolvedType::Seq(t) | PResolvedType::Set(t) | PResolvedType::TypeDef(_, t) => mentions(t, pred),
+            PResolvedType::Map(k, v) => mentions(k, pred) || mentions(v, pred),
+            PResolvedType::Tuple(ts) => ts.iter().any(|t| mentions(t, pred)),
+            PResolvedType::NamedTuple(fields) => fields.iter().any(|(_, t)| mentions(t, pred)),
+            _ => false,
+        }
 }
 
 // FnContext is defined inside impl but let's keep it as a standalone struct

@@ -46,6 +46,9 @@ mod feature1_correct {
     #[test] fn more_than_32_events() { run_test("Feature1SMLevelDecls/Correct/MoreThan32Events", Correct); }
     #[test] fn param_test() { run_test("Feature1SMLevelDecls/Correct/ParamTest", Correct); }
     #[test] fn ping_pong() { run_test("Feature1SMLevelDecls/Correct/PingPong", Correct); }
+    #[test]
+    #[ignore = "needs `scenario` coverage monitors (upstream P #985), not yet supported"]
+    fn scenario_coverage_basic() { run_test("Feature1SMLevelDecls/Correct/ScenarioCoverageBasic", Correct); }
     #[test] fn static_functions() { run_test("Feature1SMLevelDecls/Correct/StaticFunctions", Correct); }
     #[test] fn transition_function() { run_test("Feature1SMLevelDecls/Correct/TransitionFunction", Correct); }
     #[test] fn bug1() { run_test("Feature1SMLevelDecls/Correct/bug1", Correct); }
@@ -246,12 +249,23 @@ mod feature3_correct {
 
 mod feature3_static_error {
     use super::*;
+    #[test] fn ctor_arg_errors() { run_test("Feature3Exprs/StaticError/CtorArgErrors", StaticError); }
     #[test] fn exprs_operators() { run_test("Feature3Exprs/StaticError/ExprsOperators", StaticError); }
+    #[test] fn foreach_body_errors() { run_test("Feature3Exprs/StaticError/ForeachBodyErrors", StaticError); }
+    #[test] fn fun_call_arg_errors() { run_test("Feature3Exprs/StaticError/FunCallArgErrors", StaticError); }
+    #[test] fn goto_recovery_errors() { run_test("Feature3Exprs/StaticError/GotoRecoveryErrors", StaticError); }
     #[test] fn in_operator() { run_test("Feature3Exprs/StaticError/InOperator", StaticError); }
+    #[test] fn int_literal_out_of_range() { run_test("Feature3Exprs/StaticError/IntLiteralOutOfRange", StaticError); }
     #[test] fn machine_field_access() { run_test("Feature3Exprs/StaticError/MachineFieldAccess", StaticError); }
     #[test] fn machine_field_access_in_expr() { run_test("Feature3Exprs/StaticError/MachineFieldAccessInExpr", StaticError); }
     #[test] fn machine_field_access_nested() { run_test("Feature3Exprs/StaticError/MachineFieldAccessNested", StaticError); }
     #[test] fn mod_expr1() { run_test("Feature3Exprs/StaticError/ModExpr1", StaticError); }
+    #[test] fn multi_function_per_machine() { run_test("Feature3Exprs/StaticError/MultiFunctionPerMachine", StaticError); }
+    #[test] fn multi_machine_errors() { run_test("Feature3Exprs/StaticError/MultiMachineErrors", StaticError); }
+    #[test] fn multiple_errors() { run_test("Feature3Exprs/StaticError/MultipleErrors", StaticError); }
+    #[test] fn nested_expr_errors() { run_test("Feature3Exprs/StaticError/NestedExprErrors", StaticError); }
+    #[test] fn spec_receive_body_error() { run_test("Feature3Exprs/StaticError/SpecReceiveBodyError", StaticError); }
+    #[test] fn tuple_index_out_of_range() { run_test("Feature3Exprs/StaticError/TupleIndexOutOfRange", StaticError); }
     #[test] fn choose3() { run_test("Feature3Exprs/StaticError/choose3", StaticError); }
     #[test] fn fields() { run_test("Feature3Exprs/StaticError/fields", StaticError); }
     #[test] fn too_many_choices() { run_test("Feature3Exprs/StaticError/tooManyChoices", StaticError); }
@@ -553,4 +567,37 @@ mod liveness_dynamic_error {
     #[test] fn liveness_9() { run_test("Liveness/DynamicError/Liveness_9", DynamicError); }
     #[test] fn liveness_nondet() { run_test("Liveness/DynamicError/Liveness_NONDET", DynamicError); }
     #[test] fn liveness_nondet2() { run_test("Liveness/DynamicError/Liveness_NONDET2", DynamicError); }
+}
+
+// =============================================================================
+// Pinned error counts for multi-error tests (upstream P MultiErrorAcceptanceTest)
+// =============================================================================
+//
+// Each of these files packs several independent errors, so "compilation fails"
+// holds as soon as any one of them is caught. Pinning the count, as upstream
+// does, catches both a missed check and a cascade of follow-on errors.
+
+fn assert_error_count(test_dir: &str, expected: usize) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(test_dir);
+    let errors = match party::compiler::compile(&dir) {
+        Ok(_) => panic!("Expected {expected} errors but program compiled successfully"),
+        Err(errors) => errors,
+    };
+    let listed: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    assert_eq!(errors.len(), expected, "Unexpected errors for {test_dir}:\n{}", listed.join("\n"));
+}
+
+mod multi_error_counts {
+    use super::*;
+    #[test] fn ctor_arg_errors() { assert_error_count("Feature3Exprs/StaticError/CtorArgErrors", 3); }
+    #[test] fn foreach_body_errors() { assert_error_count("Feature3Exprs/StaticError/ForeachBodyErrors", 2); }
+    #[test] fn fun_call_arg_errors() { assert_error_count("Feature3Exprs/StaticError/FunCallArgErrors", 4); }
+    #[test] fn goto_recovery_errors() { assert_error_count("Feature3Exprs/StaticError/GotoRecoveryErrors", 4); }
+    #[test] fn multi_function_per_machine() { assert_error_count("Feature3Exprs/StaticError/MultiFunctionPerMachine", 3); }
+    #[test] fn multi_machine_errors() { assert_error_count("Feature3Exprs/StaticError/MultiMachineErrors", 3); }
+    #[test] fn multiple_errors() { assert_error_count("Feature3Exprs/StaticError/MultipleErrors", 4); }
+    #[test] fn nested_expr_errors() { assert_error_count("Feature3Exprs/StaticError/NestedExprErrors", 2); }
+    #[test] fn spec_receive_body_error() { assert_error_count("Feature3Exprs/StaticError/SpecReceiveBodyError", 3); }
 }
