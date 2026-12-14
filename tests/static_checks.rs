@@ -1,0 +1,416 @@
+//! Focused static checks: each snippet isolates one check that upstream P
+//! performs, next to valid programs proving the check rejects nothing correct.
+
+use party::compiler::{lexer, parser::Parser, typecheck};
+
+/// Lex, parse and type-check sources as the files of one program (as
+/// `compiler::compile` does for a directory) and return every error message.
+fn errors(sources: &[&str]) -> Vec<String> {
+    let mut programs = Vec::new();
+    for src in sources {
+        let tokens = lexer::lex(src).expect("lex");
+        match Parser::new(tokens, src.to_string()).parse_program() {
+            Ok(program) => programs.push(program),
+            Err(e) => return vec![format!("Parse error: {e}")],
+        }
+    }
+    match typecheck::check_program(&programs, &sources.join("\n")) {
+        Ok(()) => Vec::new(),
+        Err(errs) => errs.into_iter().map(|e| e.message).collect(),
+    }
+}
+
+fn assert_ok(sources: &[&str]) {
+    let errs = errors(sources);
+    assert!(errs.is_empty(), "expected no errors, got:\n{}", errs.join("\n"));
+}
+
+fn assert_single_error(sources: &[&str], expected: &str) {
+    let errs = errors(sources);
+    assert!(
+        errs.len() == 1 && errs[0].contains(expected),
+        "expected exactly one error containing {expected:?}, got:\n{}",
+        errs.join("\n")
+    );
+}
+
+// ---- Integer literals are 32-bit, as in P, and never replaced by a default ----
+
+#[test]
+fn int_literal_above_i32_max_is_rejected() {
+    assert_single_error(
+        &["machine Main { start state S { entry { var a: int; a = 2147483648; } } }"],
+        "value '2147483648' is out of range for type 'int'",
+    );
+}
+
+#[test]
+fn int_literal_beyond_i64_is_rejected_instead_of_becoming_zero() {
+    assert_single_error(
+        &["machine Main { start state S { entry { var a: int; a = 99999999999999999999; } } }"],
+        "is out of range for type 'int'",
+    );
+}
+
+#[test]
+fn int_literals_within_i32_are_accepted() {
+    assert_ok(&["machine Main { start state S { entry { var a: int; a = 2147483647; a = -2147483647; } } }"]);
+}
+
+#[test]
+fn enum_value_out_of_range_is_rejected() {
+    assert_single_error(
+        &["enum E { A = 2147483648 }\nmachine Main { start state S { } }"],
+        "is out of range for type 'int'",
+    );
+}
+
+#[test]
+fn param_value_out_of_range_is_rejected() {
+    // The sign is a separate token: -2147483648 overflows like in P.
+    assert_single_error(
+        &[r#"
+        param g: int;
+        machine Main { start state S { } }
+        test param (g in [1, -2147483648]) T [main=Main]: { Main };
+        "#],
+        "is out of range for type 'int'",
+    );
+}
+
+#[test]
+fn twise_count_out_of_range_is_rejected() {
+    assert_single_error(
+        &[r#"
+        param g: int;
+        machine Main { start state S { } }
+        test param (g in [1, 2]) (99999999999 wise) T [main=Main]: { Main };
+        "#],
+        "is out of range for type 'int'",
+    );
+}
+
+#[test]
+fn float_base_exp_literal_parts_are_checked() {
+    assert_ok(&["machine Main { start state S { entry { var f: float; f = float(15, 2); } } }"]);
+    assert_single_error(
+        &["machine Main { start state S { entry { var f: float; f = float(99999999999, 2); } } }"],
+        "value '99999999999' is out of range for type 'int'",
+    );
+    assert_single_error(
+        &["machine Main { start state S { entry { var f: float; f = float(x, 2); } } }"],
+        "expected integer",
+    );
+}
+
+// ---- receive: case events must be declared ----
+
+#[test]
+fn receive_case_with_undeclared_event_is_rejected() {
+    assert_single_error(
+        &["machine Main { start state S { entry { receive { case Undeclared: { } } } } }"],
+        "unknown event 'Undeclared'",
+    );
+}
+
+#[test]
+fn receive_cases_with_declared_and_builtin_events_are_accepted() {
+    assert_ok(&[r#"
+        event E: int;
+        machine Main {
+          start state S {
+            entry {
+              receive {
+                case E: (x: int) { }
+                case null: { }
+              }
+            }
+          }
+        }
+        "#]);
+}
+
+#[test]
+fn receive_case_event_declared_in_another_file_is_accepted() {
+    // Checked after every file is registered (the pitfall reverted in bbbc2a1).
+    assert_ok(&[
+        "machine Main { start state S { entry { receive { case E: { } } } } }",
+        "event E;",
+    ]);
+}
+
+// ---- new: the machine or interface must exist ----
+
+#[test]
+fn new_of_unknown_machine_in_expression_is_rejected() {
+    assert_single_error(
+        &["machine Main { start state S { entry { var m: machine; m = new Unknown(); } } }"],
+        "unknown machine/interface 'Unknown'",
+    );
+}
+
+#[test]
+fn new_of_unknown_machine_with_payload_reports_only_the_unknown_name() {
+    // No follow-on "does not accept a payload" error, in either form.
+    assert_single_error(
+        &["machine Main { start state S { entry { var m: machine; m = new Unknown(1); } } }"],
+        "unknown machine/interface 'Unknown'",
+    );
+    assert_single_error(
+        &["machine Main { start state S { entry { new Unknown(1); } } }"],
+        "unknown machine/interface 'Unknown'",
+    );
+}
+
+#[test]
+fn new_of_machines_and_interfaces_is_accepted() {
+    assert_ok(&[r#"
+        event E1;
+        interface I(int) receives E1;
+        machine Worker { start state S { entry (x: int) { } } }
+        machine Main {
+          start state S {
+            entry {
+              var w: machine;
+              w = new Worker(1);
+              new Worker(2);
+              w = new I(3);
+            }
+          }
+        }
+        "#]);
+}
+
+// ---- Function calls: argument count and types ----
+
+const HELPER: &str = "fun helper(a: int, b: int): int { return a + b; }";
+
+#[test]
+fn function_argument_type_mismatch_is_rejected() {
+    assert_single_error(
+        &[HELPER, r#"machine Main { start state S { entry { var x: int; x = helper(1, "str"); } } }"#],
+        "function 'helper' argument 'b' type mismatch: expected int, got string",
+    );
+}
+
+#[test]
+fn function_call_statement_checks_argument_count_and_types() {
+    assert_single_error(
+        &[HELPER, "machine Main { start state S { entry { helper(1); } } }"],
+        "function 'helper' expects 2 arguments, got 1",
+    );
+    assert_single_error(
+        &[HELPER, "machine Main { start state S { entry { helper(1, true); } } }"],
+        "argument 'b' type mismatch",
+    );
+}
+
+#[test]
+fn well_typed_calls_are_accepted() {
+    assert_ok(&[r#"
+        type Id = int;
+        enum Color { Red, Green }
+        fun takes_any(v: any) { }
+        fun takes_id(i: Id) { }
+        fun takes_int(i: int) { }
+        fun takes_color(c: Color) { }
+        fun takes_machine(m: machine) { }
+        fun takes_pair(p: (a: int, b: bool)) { }
+        fun takes_seq(s: seq[int]) { }
+        machine Main {
+          var id: Id;
+          var s: seq[int];
+          start state S {
+            entry {
+              takes_any(1);
+              takes_any("s");
+              takes_id(1);
+              takes_int(id);
+              takes_color(Red);
+              takes_machine(this);
+              takes_machine(null);
+              takes_pair((a = 1, b = true));
+              takes_seq(s);
+            }
+          }
+        }
+        "#]);
+}
+
+#[test]
+fn calls_with_typedefs_declared_later_or_in_another_file_are_accepted() {
+    // Parameter types resolve once every declaration is registered.
+    assert_ok(&[r#"
+        fun f(x: Later): bool { return true; }
+        machine Main { start state S { entry { var b: bool; b = f(1); f(2); } } }
+        type Later = int;
+        "#]);
+    assert_ok(&[
+        "fun g(x: Elsewhere) { }\nmachine Main { start state S { entry { g(1); } } }",
+        "type Elsewhere = int;",
+    ]);
+}
+
+#[test]
+fn calls_resolve_machine_methods_before_global_functions() {
+    // Same name, different signatures: each call must use its own scope.
+    assert_ok(&[r#"
+        fun describe(n: int): string { return "global"; }
+        machine A {
+          fun describe(s: string): string { return s; }
+          start state S { entry { var r: string; r = describe("method"); } }
+        }
+        machine B {
+          fun describe(b: bool): string { return "b"; }
+          start state S { entry { describe(true); } }
+        }
+        machine Main {
+          start state S { entry { var r: string; r = describe(42); } }
+        }
+        "#]);
+}
+
+// ---- goto: the payload must match the target state's entry ----
+
+#[test]
+fn goto_with_payload_to_state_whose_entry_takes_none_is_rejected() {
+    assert_single_error(
+        &["machine Main { start state S { entry { goto T, 1; } } state T { entry { } } }"],
+        "goto 'T' provides a payload but the state's entry takes none",
+    );
+    // A state without any entry takes no payload either.
+    assert_single_error(
+        &["machine Main { start state S { entry { goto T, 1; } } state T { } }"],
+        "goto 'T' provides a payload but the state's entry takes none",
+    );
+}
+
+#[test]
+fn goto_payload_type_mismatch_is_rejected() {
+    assert_single_error(
+        &[r#"machine Main { start state S { entry { goto T, "s"; } } state T { entry (x: int) { } } }"#],
+        "goto 'T' payload type mismatch: expected int, got string",
+    );
+}
+
+#[test]
+fn goto_with_several_values_is_rejected() {
+    // An entry takes at most one parameter, so P counts values rather than packing a tuple.
+    assert_single_error(
+        &["machine Main { start state S { entry { goto T, 1, 2; } } state T { entry (x: int) { } } }"],
+        "goto 'T' takes one payload of type int, got 2 values",
+    );
+}
+
+#[test]
+fn goto_payloads_matching_the_entry_are_accepted() {
+    // Includes a named entry that is a global function declared after the machine.
+    // The `on ... goto` transitions keep Party's separate named-entry rule quiet
+    // (see the ignored test below).
+    assert_ok(&[r#"
+        event eFlag: bool;
+        event eNum: int;
+        machine Main {
+          fun own_entry(b: bool) { }
+          start state S {
+            entry {
+              if ($) { goto A, 1; }
+              if ($) { goto B, true; }
+              if ($) { goto D, 5; }
+              goto C;
+            }
+            on eFlag goto B;
+            on eNum goto D;
+          }
+          state A { entry (x: int) { } }
+          state B { entry own_entry; }
+          state C { }
+          state D { entry later_entry; }
+        }
+        fun later_entry(x: int) { }
+        "#]);
+}
+
+#[test]
+#[ignore = "false positive: Party requires an `on E goto` transition with a payload \
+            for a parameterized named entry and ignores goto statements; P instead \
+            checks each transition's payload type"]
+fn state_with_parameterized_named_entry_reached_only_by_goto_is_accepted() {
+    assert_ok(&[r#"
+        machine Main {
+          fun on_enter(b: bool) { }
+          start state S { entry { goto B, true; } }
+          state B { entry on_enter; }
+        }
+        "#]);
+}
+
+// ---- Spec monitors: each forbidden operation is reported once ----
+
+#[test]
+fn forbidden_operations_in_spec_monitors_are_reported_once() {
+    let errs = errors(&[r#"
+        event E;
+        spec Watcher observes E {
+          start state S {
+            on E do {
+              receive { case E: { } }
+            }
+          }
+        }
+        machine Main { start state S { } }
+        "#]);
+    let receive_errors: Vec<_> = errs.iter().filter(|e| e.contains("cannot use receive")).collect();
+    assert_eq!(receive_errors.len(), 1, "errors:\n{}", errs.join("\n"));
+    assert!(receive_errors[0].contains("spec machine 'Watcher'"), "errors:\n{}", errs.join("\n"));
+}
+
+#[test]
+fn forbidden_operation_reached_through_a_call_from_a_spec_monitor_is_reported() {
+    let errs = errors(&[r#"
+        event E;
+        fun notify(m: machine) { send m, E; }
+        spec Watcher observes E {
+          start state S { on E do { notify(null); } }
+        }
+        machine Main { start state S { } }
+        "#]);
+    assert!(
+        errs.iter().any(|e| e.contains("cannot send events (in function 'notify'")),
+        "errors:\n{}",
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn forbidden_operation_in_spec_monitor_exit_handler_is_reported() {
+    let errs = errors(&[r#"
+        event E;
+        spec Watcher observes E {
+          start state S { exit { announce E; } }
+        }
+        machine Main { start state S { } }
+        "#]);
+    assert_eq!(errs.len(), 1, "errors:\n{}", errs.join("\n"));
+    assert!(errs[0].contains("cannot announce events"), "errors:\n{}", errs.join("\n"));
+}
+
+#[test]
+fn spec_monitor_calling_a_recursive_function_is_checked_once_per_call_chain() {
+    // Following such calls used to overflow the stack.
+    assert_ok(&[r#"
+        event E;
+        fun countdown(n: int) { if (n > 0) { countdown(n - 1); } }
+        spec Watcher observes E { start state S { on E do { countdown(3); } } }
+        machine Main { start state S { } }
+        "#]);
+    assert_single_error(
+        &[r#"
+        event E;
+        fun notify_all(m: machine, n: int) { send m, E; if (n > 0) { notify_all(m, n - 1); } }
+        spec Watcher observes E { start state S { on E do { notify_all(null, 2); } } }
+        machine Main { start state S { } }
+        "#],
+        "cannot send events (in function 'notify_all' called from S)",
+    );
+}
