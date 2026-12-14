@@ -1,0 +1,38 @@
+# changie keeps Party's changelog: each change adds a file of its own to .changes/unreleased
+# (make change), and each release batches them into its version's notes, which CHANGELOG.md
+# gathers and the GitHub release shows (RELEASE.md).
+changesDir: .changes
+unreleasedDir: unreleased
+headerPath: header.tpl.md
+changelogPath: CHANGELOG.md
+# A release can open with a few words of its own: .changes/unreleased/header.md, when there is one,
+# goes under its version's heading, before its changes.
+versionHeaderPath: header.md
+versionExt: md
+versionFormat: '## {{.Version}} - {{.Time.Format "2006-01-02"}}'
+kindFormat: '### {{.Kind}}'
+changeFormat: '* {{.Body}}'
+kinds:
+  - label: Added
+  - label: Changed
+  - label: Deprecated
+  - label: Removed
+  - label: Fixed
+  - label: Security
+newlines:
+  beforeChangelogVersion: 1
+  beforeHeaderFile: 1
+  beforeKind: 1
+  afterKind: 1
+  endOfVersion: 1
+envPrefix: CHANGIE_
+# Party is the version it is released as: `party --version` reports Cargo.toml's version, which
+# Cargo.lock repeats. Merging a version writes it to both, matching the package's own entry only,
+# as Cargo.lock lists every dependency's version too.
+replacements:
+  - path: Cargo.toml
+    find: '^(name = "party"\n)version = ".*"$'
+    replace: '${1}version = "{{.VersionNoPrefix}}"'
+  - path: Cargo.lock
+    find: '^(name = "party"\n)version = ".*"$'
+    replace: '${1}version = "{{.VersionNoPrefix}}"'

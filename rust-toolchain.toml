@@ -1,0 +1,6 @@
+# The Rust that Party builds with, here and in CI, so that `make lint` judges the same code the same
+# way everywhere: a newer clippy comes with a deliberate bump, not with whatever Rust a machine has.
+# Release builds add their target themselves (scripts/release.sh).
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

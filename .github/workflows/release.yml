@@ -1,0 +1,97 @@
+name: Release
+
+# Pushing a version's tag, as v0.1.0, or v0.1.0-rc.1 for a prerelease, releases it: Party built
+# from the tagged commit for Linux and macOS, attached to the tag's GitHub release, whose notes are
+# the version's changes in the changelog. RELEASE.md says how a version is prepared and tagged.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# A tag pushed again waits for its first run to end, rather than racing it to the release.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Check the version, lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: The tag is a version the changelog and Cargo agree on
+        run: make release-check VERSION="$GITHUB_REF_NAME"
+
+      - name: Use Rust (as rust-toolchain.toml pins it)
+        run: rustup toolchain install
+
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
+
+  package:
+    name: Package for ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          # musl links Party statically, so each Linux binary runs on any distribution.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          # Xcode links for Intel Macs too, so the Apple silicon runner builds both.
+          - target: x86_64-apple-darwin
+            runner: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Use Rust (as rust-toolchain.toml pins it)
+        run: rustup toolchain install
+
+      - name: Build and archive Party
+        run: make release-package VERSION="$GITHUB_REF_NAME" TARGET="${{ matrix.target }}"
+
+      - name: Keep the archive for the release
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-${{ matrix.target }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the release
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Gather the archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release, with its notes from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make release-publish VERSION="$GITHUB_REF_NAME" DIR=dist
