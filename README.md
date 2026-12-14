@@ -133,7 +133,10 @@ make lint       # Format check + clippy + P lint
 make test       # Run all test suites
 make build      # Debug build
 make release    # Optimized build
+make change     # Record a change for the next release's notes
 ```
+
+[RELEASE.md](RELEASE.md) says how changes reach [CHANGELOG.md](CHANGELOG.md) and how releases are made.
 
 ## License
 

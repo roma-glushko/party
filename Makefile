@@ -1,4 +1,5 @@
-.PHONY: build release lint test test-e2e clean install verify-raft verify-elevator verify-examples help
+.PHONY: build release lint test test-e2e clean install verify-raft verify-elevator verify-examples help \
+	change release-prepare release-check release-notes release-package release-publish
 
 # Each directory under examples/ holding .p files is one P project.
 EXAMPLES := $(patsubst %/,%,$(sort $(dir $(wildcard examples/*/*.p))))
@@ -45,3 +46,31 @@ verify-examples: ## Run model checker on every example except Raft
 	@for ex in $(filter-out examples/raft,$(EXAMPLES)); do \
 		cargo run -q -- verify $$ex || exit 1; \
 	done
+
+# --- Releases (RELEASE.md) ---
+
+# The changelog is changie's: each change adds a file to .changes/unreleased, and each release
+# batches them into its version's notes. Go runs the pinned changie: there is nothing to install.
+CHANGIE := go run github.com/miniscruff/changie@v1.26.0
+
+change: ## Record a change for the next release's notes
+	$(CHANGIE) new
+
+# A prerelease, as v1.2.3-rc.1, keeps the unreleased changes for its version, whose release then
+# leaves the prereleases' notes out of the changelog.
+release-prepare: ## Write VERSION's notes, CHANGELOG.md and Cargo's version (VERSION=v1.2.3)
+	@test -n "$(VERSION)" || { echo "usage: make release-prepare VERSION=v1.2.3" >&2; exit 2; }
+	$(CHANGIE) batch $(VERSION) $(if $(findstring -,$(VERSION)),--keep,--remove-prereleases)
+	$(CHANGIE) merge
+
+release-check: ## Check that the tag VERSION, the changelog and Cargo agree
+	scripts/release.sh check "$(VERSION)"
+
+release-notes: ## Print VERSION's GitHub release notes
+	@scripts/release.sh notes "$(VERSION)"
+
+release-package: ## Build VERSION's archive for TARGET, a Rust target, in target/dist
+	scripts/release.sh package "$(VERSION)" "$(TARGET)"
+
+release-publish: ## Publish VERSION's GitHub release with the archives in DIR
+	scripts/release.sh publish "$(VERSION)" "$(DIR)"
