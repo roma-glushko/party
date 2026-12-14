@@ -97,6 +97,25 @@ party verify <path> [-t test]       Run model checking
 party verify <path> --replay f.prun Replay a saved schedule
 ```
 
+## Examples
+
+[`examples/`](examples) holds P models of classic distributed algorithms, each with its correctness properties written as specs:
+
+| Example | Algorithm | What `party verify` checks |
+|---|---|---|
+| [`two-phase-commit`](examples/two-phase-commit) | Two-Phase Commit | A transaction commits only if every participant voted Yes; every transaction gets an outcome |
+| [`paxos`](examples/paxos) | Single-decree Paxos | At most one value is ever chosen, despite competing proposers and lost messages |
+| [`ring-leader-election`](examples/ring-leader-election) | Chang–Roberts leader election | Every node learns the same leader: the node with the highest id |
+| [`ricart-agrawala`](examples/ricart-agrawala) | Ricart–Agrawala mutual exclusion | At most one node is in the critical section; every request is granted |
+| [`chandy-lamport`](examples/chandy-lamport) | Chandy–Lamport snapshot | A snapshot taken during transfers accounts for exactly the bank's money |
+| [`alternating-bit`](examples/alternating-bit) | Alternating Bit Protocol | Every message is delivered once, in order, over a link that loses and duplicates |
+| [`byzantine-generals`](examples/byzantine-generals) | Byzantine Generals, OM(1) | Loyal lieutenants agree, and obey a loyal commander, despite one traitor |
+| [`elevator`](examples/elevator) | Elevator controller | Doors never open while moving; the elevator always arrives |
+| [`raft`](examples/raft) | Raft leader election | One leader per term (currently reports the counterexample shown above) |
+
+Run one with `party verify examples/paxos`, or every passing example with `make verify-examples`.
+Except for `elevator` and `raft`, each example's header ends with "Try breaking it": one-line changes that reintroduce a classic bug, so you can watch the checker find it.
+
 ## Features
 
 - **Catch bugs before production** — Finds race conditions, deadlocks, and protocol violations that tests miss
