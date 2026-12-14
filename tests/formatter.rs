@@ -256,6 +256,15 @@ fn format_function_no_params() {
     assert!(output.contains("fun doStuff(): int {"));
 }
 
+#[test]
+fn format_machine_ending_with_function() {
+    let output = format_source("machine M { var x: int; start state S { entry { Bump(); } } fun Bump() { x = x + 1; } }");
+    assert!(
+        output.ends_with("    x = x + 1;\n  }\n}\n"),
+        "machine should close right after its last function:\n{output}"
+    );
+}
+
 // ---- Statement formatting ----
 
 #[test]

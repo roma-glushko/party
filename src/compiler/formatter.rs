@@ -435,6 +435,11 @@ impl Formatter {
         }
 
         self.indent -= 1;
+        // fmt_fun ends with a newline indented for a next member; drop that indent
+        // so the closing brace does not follow a whitespace-only line.
+        while self.output.ends_with(' ') {
+            self.output.pop();
+        }
         while self.output.ends_with("\n\n") {
             self.output.pop();
         }
