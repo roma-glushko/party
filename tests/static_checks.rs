@@ -356,10 +356,9 @@ fn goto_payloads_matching_the_entry_are_accepted() {
 }
 
 #[test]
-#[ignore = "false positive: Party requires an `on E goto` transition with a payload \
-            for a parameterized named entry and ignores goto statements; P instead \
-            checks each transition's payload type"]
 fn state_with_parameterized_named_entry_reached_only_by_goto_is_accepted() {
+    // P checks the payload of each transition into the state; a goto statement
+    // carrying the payload is all this state needs.
     assert_ok(&[r#"
         machine Main {
           fun on_enter(b: bool) { }
@@ -367,6 +366,86 @@ fn state_with_parameterized_named_entry_reached_only_by_goto_is_accepted() {
           state B { entry on_enter; }
         }
         "#]);
+}
+
+// ---- Transitions: what an event carries must suit what receives it ----
+// As P's ValidateTransitions: the function an `on E do` runs, the entry of the
+// state an `on E goto` enters, and the function its `with` names.
+
+#[test]
+fn goto_handler_payload_must_suit_the_target_entry() {
+    assert_single_error(
+        &["
+        event eNum: int;
+        machine Main {
+            start state S { on eNum goto T; }
+            state T { entry (s: string) { } }
+        }
+        "],
+        "event 'eNum' payload type mismatch: the entry of state 'T' expects string, got int",
+    );
+}
+
+#[test]
+fn handler_payload_must_suit_the_function_that_receives_it() {
+    let errs = errors(&["
+        event eNum: int;
+        event eStr: string;
+        machine Main {
+            fun takes_string(s: string) { }
+            start state S {
+                on eNum do takes_string;
+                on eStr do (n: int) { }
+            }
+            state T { on eNum goto S with takes_string; }
+        }
+    "]);
+    assert_eq!(
+        errs,
+        [
+            "event 'eNum' payload type mismatch: function 'takes_string' expects string, got int",
+            "event 'eStr' payload type mismatch: the handler expects int, got string",
+            "event 'eNum' payload type mismatch: function 'takes_string' expects string, got int",
+        ]
+    );
+}
+
+#[test]
+fn event_without_payload_carries_null() {
+    let program = |param: &str| {
+        format!(
+            "event eGo;
+             machine Main {{
+                 start state S {{ on eGo goto T; }}
+                 state T {{ entry ({param}) {{ }} }}
+             }}"
+        )
+    };
+    assert_ok(&[&program("m: machine")]);
+    assert_single_error(
+        &[&program("n: int")],
+        "the entry of state 'T' expects int, got null",
+    );
+}
+
+#[test]
+fn receivers_that_suit_the_payload_are_accepted() {
+    assert_ok(&["
+        type tReq = (id: int, from: machine);
+        event eReq: tReq;
+        event eOne: (int);
+        machine Main {
+            fun handle(r: tReq) { }
+            start state S {
+                on eReq do handle;
+                on eOne goto T;
+            }
+            state T {
+                entry (n: int) { }
+                on eReq goto S;
+            }
+        }
+    "]);
 }
 
 // ---- Spec monitors: each forbidden operation is reported once ----

@@ -1,0 +1,3 @@
+kind: Fixed
+body: A state whose entry is a named function that takes a parameter is accepted when a `goto` statement brings the payload, as in P. Before, Party rejected it with "entry function 'f' expects parameter but no transitions to state 'S' carry payloads".
+time: 2026-12-15T09:54:53.884267+01:00
