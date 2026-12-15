@@ -1,0 +1,3 @@
+kind: Changed
+body: 'Party checks each event''s payload against what receives it, as P does: the function an `on E do f` runs, the entry of the state an `on E goto S` enters, and the function a `with f` names. A receiver that takes a parameter cannot handle an event without a payload. Before, Party accepted these mismatches.'
+time: 2026-12-15T09:54:54.478762+01:00

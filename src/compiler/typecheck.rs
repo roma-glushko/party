@@ -888,7 +888,8 @@ impl<'a> TypeChecker<'a> {
                 match item {
                     StateBodyItem::Entry(ee) => {
                         if let Some(fun_name) = &ee.fun_name {
-                            // Named entry function — validate it exists and has right signature
+                            // A named entry must exist. What it takes is checked against
+                            // the payloads that reach it, at each transition (below).
                             if !machine.functions.contains(fun_name)
                                 && !self.functions.contains_key(fun_name)
                             {
@@ -899,51 +900,6 @@ impl<'a> TypeChecker<'a> {
                                     ),
                                     ee.span,
                                 );
-                            }
-                            // Named entry functions with parameters: check that
-                            // the state actually receives a matching payload.
-                            // For start states: check machine constructor payload.
-                            // For non-start states: check event payloads of transitions.
-                            if let Some(fi) = self.functions.get(fun_name)
-                                && !fi.params.is_empty()
-                            {
-                                // Find the state this entry belongs to
-                                let state_name = state.name.clone();
-                                let is_start = state.is_start;
-                                if is_start {
-                                    // Start state: check if machine is created with payload
-                                    let machine_payload = machine.entry_payload.clone();
-                                    if machine_payload.is_none() {
-                                        self.err(
-                                                format!("entry function '{fun_name}' expects parameter but machine '{}' is not created with a payload", m.name),
-                                                ee.span,
-                                            );
-                                    }
-                                } else {
-                                    // Non-start state: check if any transition to this state carries a payload
-                                    let has_payload_transition =
-                                        machine.state_handlers.values().any(|sh| {
-                                            sh.handlers.iter().any(|(event, kind)| {
-                                                if let HandlerKind::Goto(target) = kind
-                                                    && target == &state_name
-                                                {
-                                                    // Check if the event has a payload
-                                                    return self
-                                                        .events
-                                                        .get(event)
-                                                        .and_then(|e| e.payload.as_ref())
-                                                        .is_some();
-                                                }
-                                                false
-                                            })
-                                        });
-                                    if !has_payload_transition {
-                                        self.err(
-                                                format!("entry function '{fun_name}' expects parameter but no transitions to state '{state_name}' carry payloads"),
-                                                ee.span,
-                                            );
-                                    }
-                                }
                             }
                         }
                         if let Some(handler) = &ee.anon_handler {
@@ -1008,15 +964,36 @@ impl<'a> TypeChecker<'a> {
                     StateBodyItem::OnEventDoAction(on) => {
                         // null is a valid event for default handler
 
-                        if let Some(fun_name) = &on.fun_name
-                            && !machine.functions.contains(fun_name)
-                            && !self.functions.contains_key(fun_name)
-                        {
-                            self.err(
-                                format!(
-                                    "handler function '{fun_name}' not found in machine '{}'",
-                                    m.name
-                                ),
+                        if let Some(fun_name) = &on.fun_name {
+                            if !machine.functions.contains(fun_name)
+                                && !self.functions.contains_key(fun_name)
+                            {
+                                self.err(
+                                    format!(
+                                        "handler function '{fun_name}' not found in machine '{}'",
+                                        m.name
+                                    ),
+                                    on.span,
+                                );
+                            }
+                            let params = self.callee_param_types(fun_name, &m.name);
+                            self.check_handler_payloads(
+                                &on.events,
+                                params,
+                                &format!("function '{fun_name}'"),
+                                on.span,
+                            );
+                        }
+                        if let Some(handler) = &on.anon_handler {
+                            let params = handler
+                                .param
+                                .iter()
+                                .map(|p| self.resolve_type(&p.ty))
+                                .collect();
+                            self.check_handler_payloads(
+                                &on.events,
+                                Some(params),
+                                "the handler",
                                 on.span,
                             );
                         }
@@ -1045,15 +1022,41 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
 
-                        if let Some(fun_name) = &on.with_fun_name
-                            && !machine.functions.contains(fun_name)
-                            && !self.functions.contains_key(fun_name)
-                        {
-                            self.err(
-                                format!(
-                                    "transition function '{fun_name}' not found in machine '{}'",
-                                    m.name
-                                ),
+                        let entry = machine
+                            .state_handlers
+                            .get(&on.target)
+                            .map(|target| &target.entry);
+                        let params = entry.and_then(|entry| self.entry_param_types(&m.name, entry));
+                        let entry_of = format!("the entry of state '{}'", on.target);
+                        self.check_handler_payloads(&on.events, params, &entry_of, on.span);
+
+                        if let Some(fun_name) = &on.with_fun_name {
+                            if !machine.functions.contains(fun_name)
+                                && !self.functions.contains_key(fun_name)
+                            {
+                                self.err(
+                                    format!("transition function '{fun_name}' not found in machine '{}'", m.name),
+                                    on.span,
+                                );
+                            }
+                            let params = self.callee_param_types(fun_name, &m.name);
+                            self.check_handler_payloads(
+                                &on.events,
+                                params,
+                                &format!("function '{fun_name}'"),
+                                on.span,
+                            );
+                        }
+                        if let Some(handler) = &on.with_anon_handler {
+                            let params = handler
+                                .param
+                                .iter()
+                                .map(|p| self.resolve_type(&p.ty))
+                                .collect();
+                            self.check_handler_payloads(
+                                &on.events,
+                                Some(params),
+                                "the handler",
                                 on.span,
                             );
                         }
@@ -1622,6 +1625,48 @@ impl<'a> TypeChecker<'a> {
             EntryDecl::Named(fun) => self
                 .callee_params(fun, Some(machine))
                 .map(|params| params.into_iter().map(|(_, ty)| ty).collect()),
+        }
+    }
+
+    /// The parameter types of the function `name` names in `machine`.
+    fn callee_param_types(&self, name: &str, machine: &str) -> Option<Vec<PResolvedType>> {
+        self.callee_params(name, Some(machine))
+            .map(|params| params.into_iter().map(|(_, ty)| ty).collect())
+    }
+
+    /// As P validates a transition: what each of `events` carries must suit
+    /// `receiver`, the function that is given it, whose parameter types are
+    /// `params` (None when it is unknown, which is reported elsewhere). A
+    /// receiver without a parameter takes any payload; an event without one
+    /// carries null; a one-element tuple may stand for its element.
+    fn check_handler_payloads(
+        &mut self,
+        events: &[String],
+        params: Option<Vec<PResolvedType>>,
+        receiver: &str,
+        span: Span,
+    ) {
+        let Some([expected]) = params.as_deref() else {
+            return;
+        };
+        for event in events {
+            let Some(info) = self.events.get(event) else {
+                continue; // unknown events are reported elsewhere
+            };
+            let actual = info.payload.clone().unwrap_or(PResolvedType::Null);
+            if !can_check_argument(expected, &actual) || expected.is_assignable_from(&actual) {
+                continue;
+            }
+            if let PResolvedType::Tuple(elements) = actual.canonicalize()
+                && let [element] = elements.as_slice()
+                && expected.is_assignable_from(element)
+            {
+                continue;
+            }
+            self.err(
+                format!("event '{event}' payload type mismatch: {receiver} expects {expected}, got {actual}"),
+                span,
+            );
         }
     }
 
