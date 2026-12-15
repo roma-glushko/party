@@ -66,6 +66,36 @@ fn format_diff_shows_the_changes_and_makes_none() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
 }
 
+#[test]
+fn format_names_the_project_file_whose_files_it_formats() {
+    // The project lists a folder beside its own: its files are formatted too.
+    let dir = scratch(
+        "format-project",
+        &[
+            (
+                "App/App.pproj",
+                "<Project><InputFiles><PFile>./PSrc/</PFile><PFile>../Common/</PFile>\
+                 </InputFiles></Project>",
+            ),
+            ("App/PSrc/Main.p", "machine Main { start state S { } }\n"),
+            ("Common/Done.p", "event   eDone ;\n"),
+        ],
+    );
+    let output = format(&dir.join("App"), &[]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let project = dir.join("App/App.pproj");
+    assert!(
+        stderr.contains(&format!(".. Found P project file: {}\n", project.display())),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let common = dir.join("Common/Done.p");
+    assert!(
+        stdout.contains(&format!("Formatted {}\n", common.display())),
+        "{stdout}"
+    );
+}
+
 /// Main pings itself forever, so every run takes all the steps it may.
 const PING_FOREVER: &str = r#"
 event Ping;

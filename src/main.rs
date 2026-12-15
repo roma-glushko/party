@@ -35,12 +35,11 @@ struct Cli {
 enum Command {
     /// Check .p files for parse errors and type errors.
     ///
-    /// Runs the parser and type checker on the project's .p files (all .p
-    /// files below a directory, or those a .pproj file lists). Reports errors
-    /// with file, line, and column info.
+    /// Runs the parser and type checker on the program's .p files. Reports
+    /// errors with file, line, and column info.
     /// Exit code 0 if no errors, 1 if errors found.
     Lint {
-        /// Directory containing .p files, a .pproj project file, or a .p file
+        #[arg(help = PATH_HELP, long_help = PATH_LONG_HELP)]
         path: PathBuf,
     },
 
@@ -56,7 +55,7 @@ enum Command {
     /// and functions get a blank line around them. Empty bodies go on
     /// one line.
     Format {
-        /// .p file or directory containing .p files
+        #[arg(help = PATH_HELP, long_help = PATH_LONG_HELP)]
         path: PathBuf,
 
         /// Check formatting without modifying files.
@@ -89,7 +88,7 @@ enum Command {
     ///   party verify myproject/ -t TestSafety
     ///   party verify myproject/ --replay myproject/TestSafety.prun
     Verify {
-        /// Directory containing .p files, a .pproj project file, or a .p file
+        #[arg(help = PATH_HELP, long_help = PATH_LONG_HELP)]
         path: PathBuf,
 
         /// Name of the test case to verify, or of a parametric test
@@ -132,6 +131,14 @@ enum Command {
         replay: Option<PathBuf>,
     },
 }
+
+/// The program a command reads, found as `project::source_files` finds it.
+const PATH_HELP: &str = "A .p file, a P project, or a directory of .p files";
+const PATH_LONG_HELP: &str = "A .p file, a P project, or a directory of .p files.\n\n\
+    A P project is a .pproj file, or a directory that holds one. Its .p files are those \
+    the .pproj lists, and they can be in other directories. In a directory without a \
+    .pproj, the .p files are those in it and in the directories directly inside it, such \
+    as PSrc/, PSpec/ and PTst/.";
 
 const SEPARATOR: &str = "----------------------------------------";
 
@@ -478,6 +485,10 @@ fn run_compile(path: &Path) -> Option<CompiledProgram> {
 fn run_format(path: &Path, check: bool, diff: bool) -> i32 {
     use party::compiler::project;
 
+    // A project's files can lie outside `path`: name the list they come from.
+    if let Some(project_file) = project::project_file(path) {
+        eprintln!(".. Found P project file: {}", project_file.display());
+    }
     let files = match project::source_files(path) {
         Ok(files) => files,
         Err(e) => {
