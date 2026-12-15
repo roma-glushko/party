@@ -662,6 +662,43 @@ fn aliases_of_other_types_are_still_rejected_there() {
     );
 }
 
+// ---- Conditions: `if` and `while` need a bool, as in P ----
+
+#[test]
+fn conditions_that_are_not_bool_are_rejected() {
+    let errs = errors(&["
+        type Count = int;
+        machine Main {
+            var i: int;
+            var c: Count;
+            var s: string;
+            start state S { entry { if (i) { } while (c) { } if (s) { } else { } } }
+        }
+    "]);
+    assert_eq!(
+        errs,
+        [
+            "if condition must be bool, got int",
+            "while condition must be bool, got Count",
+            "if condition must be bool, got string",
+        ]
+    );
+}
+
+#[test]
+fn conditions_that_are_bool_are_accepted() {
+    assert_ok(&["
+        type Flag = bool;
+        fun Ready(): bool { return true; }
+        machine Main {
+            var b: bool;
+            var f: Flag;
+            var n: int;
+            start state S { entry { if (b) { } while (f && n < 3) { n = n + 1; } if (Ready()) { } } }
+        }
+    "]);
+}
+
 // ---- Assignments: only a variable can be assigned, as in P ----
 
 #[test]
