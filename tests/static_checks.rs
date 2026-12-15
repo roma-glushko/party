@@ -478,3 +478,59 @@ fn errors_come_in_declaration_order_on_every_run() {
         assert_eq!(errors(&[source]), expected);
     }
 }
+
+// ---- Declaration order: a type may name what is declared after it, as in P ----
+
+#[test]
+fn typedef_may_name_a_machine_declared_after_it() {
+    // The shape of upstream's Tutorial/1_ClientServer.
+    assert_ok(&[
+        "type tReq = (source: Client, amount: int);
+         event eReq: tReq;
+         machine Server { start state S { on eReq do (req: tReq) { } } }",
+        "machine Client {
+             var server: Server;
+             start state S { entry { send server, eReq, (source = this, amount = 1); } }
+         }",
+    ]);
+}
+
+#[test]
+fn types_may_name_typedefs_declared_after_them() {
+    assert_ok(&["
+        event eMoved: (dest: tPoint, steps: int);
+        machine Main {
+            var at: tPoint;
+            start state S { entry { at.x = 1; at = Moved(at); send this, eMoved, (dest = at, steps = 1); } }
+        }
+        fun Moved(p: tPoint): tPosition { return p; }
+        type tPosition = tPoint;
+        type tPoint = (x: int, y: int);
+    "]);
+}
+
+#[test]
+fn start_entry_may_name_a_function_declared_after_the_machine() {
+    let program = |arg: &str| {
+        format!(
+            "machine Main {{ start state S {{ entry {{ new Worker({arg}); }} }} }}
+             machine Worker {{ start state S {{ entry Init; }} }}
+             fun Init(n: int) {{ }}"
+        )
+    };
+    assert_ok(&[&program("3")]);
+    // The payload is checked against the function's parameter, not skipped.
+    assert_single_error(&[&program("\"three\"")], "expects payload int, got string");
+}
+
+#[test]
+fn typedef_that_names_itself_is_rejected() {
+    for source in [
+        "type A = A;",
+        "type A = B; type B = A;",
+        "type T = (n: int, next: T);",
+    ] {
+        let program = format!("{source}\nmachine Main {{ start state S {{ }} }}");
+        assert_single_error(&[&program], "circular type definition");
+    }
+}

@@ -1,0 +1,3 @@
+kind: Fixed
+body: A type may name a typedef, machine or interface declared after it or in another file, as in P. Before, this caused false errors such as "cannot assign tWithDrawReq to tWithDrawReq", which kept P's tutorial projects from compiling.
+time: 2026-12-15T09:54:27.923386+01:00
