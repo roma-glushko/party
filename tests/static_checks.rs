@@ -699,6 +699,62 @@ fn conditions_that_are_bool_are_accepted() {
     "]);
 }
 
+// ---- Type names: a type must name a declaration, as in P ----
+
+#[test]
+fn type_names_that_name_no_declaration_are_rejected() {
+    // Each is reported once where it is written, though some are resolved twice.
+    let errs = errors(&["
+        type tPair = (first: tMissing, second: int);
+        event eData: tPayload;
+        fun F(x: tParam): tResult;
+        fun G() { var y: tLocal; }
+        fun H() { var a: any; a = default(tDefault); a = a as tCast; }
+        machine Main {
+            var field: seq[tField];
+            start state S { }
+        }
+    "]);
+    let missing = |name: &str| {
+        format!("could not find enum, typedef, event set, machine, or interface '{name}'")
+    };
+    assert_eq!(
+        errs,
+        [
+            missing("tMissing"),
+            missing("tPayload"),
+            missing("tParam"),
+            missing("tResult"),
+            missing("tField"),
+            missing("tLocal"),
+            missing("tDefault"),
+            missing("tCast"),
+        ]
+    );
+}
+
+#[test]
+fn type_names_may_name_any_declaration_p_accepts_as_a_type() {
+    assert_ok(&["
+        enum tColor { Red, Green }
+        type tAlias = int;
+        type tForeign;
+        event eNote;
+        eventset esNotes = { eNote };
+        interface IMain() receives eNote;
+        machine Main {
+            var color: tColor;
+            var alias: tAlias;
+            var foreign: tForeign;
+            var self_ref: Main;
+            var interface_ref: IMain;
+            var event_set: esNotes;
+            var event_ref: eNote;
+            start state S { }
+        }
+    "]);
+}
+
 // ---- Assignments: only a variable can be assigned, as in P ----
 
 #[test]

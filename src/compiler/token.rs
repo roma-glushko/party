@@ -3,7 +3,7 @@ use std::fmt;
 
 /// Byte-offset span in source code, in the file numbered `file` among those
 /// compiled together: 0 when there is one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
