@@ -61,22 +61,22 @@ machine Main {
 Party takes `.p` files describing state machines and specifications, then explores interleavings of the machines and their nondeterministic choices to find bugs:
 
 ```
-$ party verify examples/raft -t TestRaft
+$ party verify examples/raft -t TestRaft --seed 8
 .. Checking test case: TestRaft
 Starting model checking ...
-  Strategy: Hybrid, iterations per test case: 200, max steps: 3000
-... Model checking completed in 0.06s (101 runs)
+  Strategy: Hybrid, iterations per test case: 200, max steps: 3000, seed: 8
+... Model checking completed in 0.07s (101 runs)
 ... Found a bug.
 Test case: TestRaft
-Error: Assertion failed: Safety violation: two leaders in term 43
+Error: Assertion failed: Safety violation: two leaders in term 41
 
-=== Counterexample Trace (last 30 of 1336 steps) ===
-  ... (1306 earlier steps omitted)
+=== Counterexample Trace (last 30 of 1096 steps) ===
+  ... (1066 earlier steps omitted)
   ...
-  <1333> RaftNode#4(CandidateState) dequeue eVoteResponse
-  <1334> RaftNode#4(CandidateState) -> LeaderState
-  <1335> RaftNode#4(LeaderState) send eAppendEntries -> RaftNode#2
-  <1336> SingleLeaderPerTerm#0(Monitoring) ERROR Assertion failed: Safety violation: two leaders in term 43
+  <1093> RaftNode#2(CandidateState) dequeue eVoteResponse
+  <1094> RaftNode#2(CandidateState) -> LeaderState
+  <1095> RaftNode#2(LeaderState) send eAppendEntries -> RaftNode#3
+  <1096> SingleLeaderPerTerm#0(Monitoring) ERROR Assertion failed: Safety violation: two leaders in term 41
 === End Trace ===
 Schedule saved to: examples/raft/TestRaft.prun
 Replay with: party verify examples/raft --replay examples/raft/TestRaft.prun
@@ -126,6 +126,7 @@ party verify <path> --replay f.prun  Replay a saved schedule
 | `-s, --max-steps <n>` | 3000 | Scheduling steps per run |
 | `--strategy <name>` | `hybrid` | How runs choose interleavings: `hybrid`, `random`, `dfs` or `pct` |
 | `--priority-changes <n>` | 3 | Priority changes per run of the `pct` strategy |
+| `--seed <n>` | random | Seed for the random choices. A check with the same seed and options makes the same runs, so a clean check can be repeated. `verify` prints the seed it used. |
 | `--coverage` | | List how many runs reached each state and event handler |
 | `--replay <file>` | | Replay a saved `.prun` schedule |
 

@@ -1,0 +1,3 @@
+kind: Added
+body: '`party verify` prints the seed of its random choices, and `--seed <n>` sets it. A check with the same seed and options makes the same runs, so a check that found no bug, such as one in CI, can be repeated exactly. Without `--seed`, Party picks a random seed, as before.'
+time: 2026-12-15T13:09:44.566564+01:00

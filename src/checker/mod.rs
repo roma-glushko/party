@@ -8,6 +8,9 @@ pub mod value;
 
 use std::sync::Arc;
 
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+
 use crate::compiler::CompiledProgram;
 use coverage::Coverage;
 use program::ProgramIndex;
@@ -68,6 +71,9 @@ pub struct CheckConfig {
     pub strategy: Strategy,
     /// Priority changes per PCT run.
     pub priority_changes: usize,
+    /// Seeds the random choices, so that a check with the same seed makes
+    /// the same runs. Random by default.
+    pub seed: u64,
 }
 
 impl Default for CheckConfig {
@@ -78,6 +84,7 @@ impl Default for CheckConfig {
             max_steps: runtime::DEFAULT_MAX_STEPS,
             strategy: Strategy::Hybrid,
             priority_changes: 3,
+            seed: rand::random(),
         }
     }
 }
@@ -171,10 +178,13 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
             ok: true,
             ..Default::default()
         };
+        // Every random choice of the check derives from the seed.
+        let mut rngs = StdRng::seed_from_u64(config.seed);
         for case in &cases {
             result.tests.push(case.name.clone());
             result.coverage.declare(&index, case);
-            if let Err(failure) = check_case(&index, case, config, program, &mut result) {
+            if let Err(failure) = check_case(&index, case, config, program, &mut rngs, &mut result)
+            {
                 return CheckResult {
                     tests: result.tests,
                     runs: result.runs,
@@ -190,11 +200,13 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
 }
 
 /// Runs `case` as `config` says, counting runs and coverage in `progress`.
+/// Random and PCT runs take their random number generators from `rngs`.
 fn check_case(
     index: &Arc<ProgramIndex>,
     case: &TestCase,
     config: &CheckConfig,
     program: &CompiledProgram,
+    rngs: &mut StdRng,
     progress: &mut CheckResult,
 ) -> Result<(), Box<CheckResult>> {
     let n = config.iterations;
@@ -252,7 +264,7 @@ fn check_case(
         }
     }
 
-    let mut pct = PctScheduler::new(config.priority_changes);
+    let mut pct = PctScheduler::new(config.priority_changes, StdRng::from_rng(rngs));
     for _ in 0..pct_runs {
         let Chooser::Pct(next) = run(Chooser::Pct(pct), true)?.into_chooser() else {
             unreachable!("a run keeps the chooser it was given");
@@ -272,7 +284,7 @@ fn check_case(
             2 => Some(false),
             _ => None,
         };
-        run(Chooser::random(bias), preemptive)?;
+        run(Chooser::random(StdRng::from_rng(rngs), bias), preemptive)?;
     }
     Ok(())
 }

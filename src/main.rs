@@ -105,6 +105,12 @@ enum Command {
         #[arg(long = "priority-changes", default_value_t = CheckConfig::default().priority_changes)]
         priority_changes: usize,
 
+        /// Seed for the random choices: a check with the same seed and
+        /// options makes the same runs. Without it, Party picks a seed and
+        /// prints it.
+        #[arg(long = "seed")]
+        seed: Option<u64>,
+
         /// After a clean check, list how many runs reached each state and
         /// event handler, not only those no run reached
         #[arg(long = "coverage")]
@@ -158,6 +164,7 @@ fn run(cli: Cli) -> i32 {
             max_steps,
             strategy,
             priority_changes,
+            seed,
             coverage,
             replay,
         } => {
@@ -170,6 +177,7 @@ fn run(cli: Cli) -> i32 {
                 max_steps,
                 strategy,
                 priority_changes,
+                seed: seed.unwrap_or_else(rand::random),
             };
             match replay {
                 Some(schedule) => run_replay(&program, &config, &schedule),
@@ -223,8 +231,8 @@ fn run_verify(
         println!(".. Checking test case: {}", case.name);
     }
     println!(
-        "Starting model checking ...\n  Strategy: {:?}, iterations per test case: {}, max steps: {}",
-        config.strategy, config.iterations, config.max_steps
+        "Starting model checking ...\n  Strategy: {:?}, iterations per test case: {}, max steps: {}, seed: {}",
+        config.strategy, config.iterations, config.max_steps, config.seed
     );
     let start = Instant::now();
     let result = party::checker::check_with_config(program, &config);

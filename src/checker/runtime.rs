@@ -128,7 +128,7 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             max_steps: DEFAULT_MAX_STEPS,
-            chooser: Chooser::random(None),
+            chooser: Chooser::random(rand::make_rng(), None),
             preemptive: false,
             files: Arc::new([]),
         }

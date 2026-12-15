@@ -46,6 +46,28 @@ fn verify_counts_the_runs_that_stop_at_the_step_limit() {
     );
 }
 
+#[test]
+fn verify_prints_the_seed_of_its_random_choices() {
+    let args = ["-i", "1", "-s", "10"];
+    let stdout = verify(
+        "seed",
+        PING_FOREVER,
+        &[&args[..], &["--seed", "42"]].concat(),
+    );
+    assert!(stdout.contains("max steps: 10, seed: 42\n"), "{stdout}");
+
+    // Without --seed, Party picks one, so that the check can be repeated.
+    let stdout = verify("random-seed", PING_FOREVER, &args);
+    let seed = stdout
+        .split("max steps: 10, seed: ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next());
+    assert!(
+        seed.is_some_and(|seed| seed.parse::<u64>().is_ok()),
+        "{stdout}"
+    );
+}
+
 /// Two clients call a server with a send, then a receive. A run stalls when
 /// the server, about to reply to one client, lets the other client run: that
 /// client sends its request and waits for the reply, and the server can

@@ -114,6 +114,42 @@ fn pct_finds_an_ordering_bug_and_its_schedule_replays() {
     assert_eq!(replayed.error.as_deref(), Some(error.as_str()));
 }
 
+/// Main tosses coins, then fails, so the schedule of the failing run records
+/// how every coin fell.
+const COIN_TOSSES: &str = r#"
+machine Main {
+    start state Toss {
+        entry {
+            var tosses: int;
+            var heads: int;
+            while (tosses < 32) {
+                if ($) { heads = heads + 1; }
+                tosses = tosses + 1;
+            }
+            assert false, "tossed";
+        }
+    }
+}
+"#;
+
+#[test]
+fn the_same_seed_makes_the_same_choices() {
+    let program = compile(COIN_TOSSES);
+    for strategy in [Strategy::Random, Strategy::Pct] {
+        let tosses = |seed| {
+            let config = CheckConfig {
+                strategy,
+                seed,
+                ..CheckConfig::default()
+            };
+            let schedule = check_with_config(&program, &config).schedule;
+            schedule.expect("the first run fails").to_string()
+        };
+        assert_eq!(tosses(7), tosses(7), "{strategy:?}");
+        assert_ne!(tosses(7), tosses(8), "{strategy:?}");
+    }
+}
+
 /// `Failover` is only reachable through `Crash`, which nothing sends.
 const UNREACHED_FAILOVER: &str = r#"
 event Ping;

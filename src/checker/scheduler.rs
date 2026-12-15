@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use rand::RngExt;
-use rand::rngs::ThreadRng;
+use rand::rngs::StdRng;
 
 use super::trace::Choice;
 
@@ -104,9 +104,9 @@ impl DfsScheduler {
 /// Steps count only choices between several machines, so that every change
 /// point changes something. Upstream gets the same effect by moving a change
 /// point that falls on a step with a single runnable machine to the next step.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PctScheduler {
-    rng: ThreadRng,
+    rng: StdRng,
     /// Change points per run.
     changes: usize,
     /// Machine choices made in the current run.
@@ -121,10 +121,11 @@ pub struct PctScheduler {
 
 impl PctScheduler {
     /// A scheduler that changes priorities `changes` times per run, from the
-    /// second run on: the first run measures how long runs are.
-    pub fn new(changes: usize) -> Self {
+    /// second run on: the first run measures how long runs are. Its random
+    /// draws come from `rng`.
+    pub fn new(changes: usize, rng: StdRng) -> Self {
         Self {
-            rng: rand::rng(),
+            rng,
             changes,
             steps: 0,
             longest: 0,
@@ -205,7 +206,7 @@ pub enum Chooser {
     /// Uniformly random choices. `bias` fixes every unfair boolean (`$`) to one
     /// value, which reaches bugs that need the same answer many times in a row.
     Random {
-        rng: ThreadRng,
+        rng: StdRng,
         bias: Option<bool>,
     },
     Dfs(DfsScheduler),
@@ -215,11 +216,8 @@ pub enum Chooser {
 }
 
 impl Chooser {
-    pub fn random(bias: Option<bool>) -> Self {
-        Chooser::Random {
-            rng: rand::rng(),
-            bias,
-        }
+    pub fn random(rng: StdRng, bias: Option<bool>) -> Self {
+        Chooser::Random { rng, bias }
     }
 
     /// Picks one of `options` (machine ids, at least two).
@@ -285,6 +283,7 @@ impl Chooser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
     use std::collections::HashSet;
 
     /// Enumerates every path of a tree whose shape depends on earlier choices:
@@ -316,7 +315,7 @@ mod tests {
 
     #[test]
     fn pct_keeps_running_the_highest_priority_machine() {
-        let mut pct = PctScheduler::new(0);
+        let mut pct = PctScheduler::new(0, StdRng::seed_from_u64(0));
         assert_eq!(
             pct.next(&[1, 2]),
             1,
@@ -329,7 +328,7 @@ mod tests {
 
     #[test]
     fn pct_demotes_the_machine_about_to_run_at_each_change_point() {
-        let mut pct = PctScheduler::new(0);
+        let mut pct = PctScheduler::new(0, StdRng::seed_from_u64(0));
         pct.change_points = BTreeSet::from([1, 2]);
         assert_eq!(pct.next(&[1, 2]), 1);
         assert_eq!(pct.next(&[1, 2]), 2);
@@ -339,7 +338,7 @@ mod tests {
 
     #[test]
     fn pct_draws_change_points_from_the_longest_run_so_far() {
-        let mut pct = PctScheduler::new(3);
+        let mut pct = PctScheduler::new(3, StdRng::seed_from_u64(0));
         assert!(pct.change_points.is_empty(), "the first run has none");
         for _ in 0..10 {
             pct.next(&[1, 2]);
