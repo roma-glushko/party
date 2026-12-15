@@ -1,20 +1,25 @@
 //! Focused static checks: each snippet isolates one check that upstream P
 //! performs, next to valid programs proving the check rejects nothing correct.
 
-use party::compiler::{lexer, parser::Parser, typecheck};
+use party::compiler::{SourceFile, lexer, parser::Parser, typecheck};
 
 /// Lex, parse and type-check sources as the files of one program (as
 /// `compiler::compile` does for a directory) and return every error message.
 fn errors(sources: &[&str]) -> Vec<String> {
     let mut programs = Vec::new();
-    for src in sources {
-        let tokens = lexer::lex(src).expect("lex");
+    let mut files = Vec::new();
+    for (index, src) in sources.iter().enumerate() {
+        let tokens = lexer::lex_file(src, index).expect("lex");
         match Parser::new(tokens, src.to_string()).parse_program() {
             Ok(program) => programs.push(program),
             Err(e) => return vec![format!("Parse error: {e}")],
         }
+        files.push(SourceFile {
+            path: format!("{index}.p").into(),
+            text: src.to_string(),
+        });
     }
-    match typecheck::check_program(&programs, &sources.join("\n")) {
+    match typecheck::check_program(&programs, &files) {
         Ok(()) => Vec::new(),
         Err(errs) => errs.into_iter().map(|e| e.message).collect(),
     }

@@ -25,53 +25,58 @@ pub fn compile(path: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
     compile_files(&files)
 }
 
+/// A source file of a program: where it is, and its text.
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub text: String,
+}
+
 /// Compile the program made of these source files.
-pub fn compile_files(files: &[PathBuf]) -> Result<CompiledProgram, Vec<CompileError>> {
-    let mut sources = Vec::new();
-    for path in files {
-        sources.push((path.clone(), read_source(path).map_err(|e| vec![e])?));
+pub fn compile_files(paths: &[PathBuf]) -> Result<CompiledProgram, Vec<CompileError>> {
+    let mut files = Vec::new();
+    for path in paths {
+        let text = read_source(path).map_err(|e| vec![e])?;
+        files.push(SourceFile {
+            path: path.clone(),
+            text,
+        });
     }
 
-    // Phase 1: Lex all sources
+    // Phase 1: Lex all sources. Each token's span records its file's index.
     let mut all_tokens = Vec::new();
-    for (path, source) in &sources {
-        match lexer::lex(source) {
-            Ok(tokens) => all_tokens.push((path.clone(), tokens, source.clone())),
+    for (index, file) in files.iter().enumerate() {
+        match lexer::lex_file(&file.text, index) {
+            Ok(tokens) => all_tokens.push(tokens),
             Err(e) => {
-                return Err(vec![CompileError::from_offset(
-                    format!("Lexer error in {}: {e}", path.display()),
-                    source,
-                    e.offset,
-                )]);
+                return Err(vec![
+                    CompileError::from_offset(format!("Lexer error: {e}"), &file.text, e.offset)
+                        .in_file(&file.path),
+                ]);
             }
         }
     }
 
     // Phase 2: Parse all sources
     let mut programs = Vec::new();
-    let mut combined_source = String::new();
-    for (_path, tokens, source) in all_tokens {
-        let mut p = parser::Parser::new(tokens, source.clone());
+    for (tokens, file) in all_tokens.into_iter().zip(&files) {
+        let mut p = parser::Parser::new(tokens, file.text.clone());
         match p.parse_program() {
-            Ok(prog) => {
-                programs.push(prog);
-                if !combined_source.is_empty() {
-                    combined_source.push('\n');
-                }
-                combined_source.push_str(&source);
-            }
+            Ok(prog) => programs.push(prog),
             Err(e) => {
-                return Err(vec![CompileError::from_offset(
-                    format!("Parse error: {e}"),
-                    &source,
-                    e.span.start,
-                )]);
+                return Err(vec![
+                    CompileError::from_offset(
+                        format!("Parse error: {e}"),
+                        &file.text,
+                        e.span.start,
+                    )
+                    .in_file(&file.path),
+                ]);
             }
         }
     }
 
     // Phase 3: Type check
-    typecheck::check_program(&programs, &combined_source)?;
+    typecheck::check_program(&programs, &files)?;
 
     Ok(CompiledProgram { programs })
 }

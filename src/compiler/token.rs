@@ -1,16 +1,22 @@
 use logos::Logos;
 use std::fmt;
 
-/// Byte-offset span in source code.
+/// Byte-offset span in source code, in the file numbered `file` among those
+/// compiled together: 0 when there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
+    pub file: usize,
 }
 
 impl Span {
     pub fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
+        Self {
+            start,
+            end,
+            file: 0,
+        }
     }
 }
 

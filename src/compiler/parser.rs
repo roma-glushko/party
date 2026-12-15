@@ -20,14 +20,26 @@ pub struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
     source: String,
+    /// The file the tokens are from, given to every span made from several.
+    file: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<SpannedToken>, source: String) -> Self {
+        let file = tokens.first().map_or(0, |t| t.span.file);
         Self {
             tokens,
             pos: 0,
             source,
+            file,
+        }
+    }
+
+    fn span_between(&self, start: usize, end: usize) -> Span {
+        Span {
+            start,
+            end,
+            file: self.file,
         }
     }
 
@@ -64,7 +76,7 @@ impl Parser {
         self.tokens
             .get(self.pos)
             .map(|t| t.span)
-            .unwrap_or(Span::new(self.source.len(), self.source.len()))
+            .unwrap_or(self.span_between(self.source.len(), self.source.len()))
     }
 
     fn at_end(&self) -> bool {
@@ -130,7 +142,7 @@ impl Parser {
         } else {
             start
         };
-        Span::new(start, end)
+        self.span_between(start, end)
     }
 
     // ---- Program ----
@@ -1343,7 +1355,7 @@ impl Parser {
             let start = left.span().start;
             let next_min = if right_assoc { prec } else { prec + 1 };
             let right = self.parse_expr(next_min)?;
-            let span = Span::new(start, right.span().end);
+            let span = self.span_between(start, right.span().end);
             left = Expr::BinOp(op, Box::new(left), Box::new(right), span);
         }
 
