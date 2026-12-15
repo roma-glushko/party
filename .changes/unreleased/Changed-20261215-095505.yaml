@@ -1,0 +1,3 @@
+kind: Changed
+body: Assigning to a name that is not a declared variable, or to a global param, is an error, as in P. Before, Party accepted such an assignment.
+time: 2026-12-15T09:55:05.023711+01:00
