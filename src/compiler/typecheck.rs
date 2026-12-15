@@ -1105,6 +1105,27 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// P requires the condition of an `if` or `while` to be a `bool`, which a
+    /// typedef of `bool` is. `any` and `void` pass, as they do for `assert`.
+    fn check_condition(
+        &mut self,
+        statement: &str,
+        cond: &Expr,
+        ctx: &FnContext,
+        locals: &mut HashMap<String, PResolvedType>,
+    ) {
+        let ty = self.infer_expr_type(cond, ctx, locals);
+        if !matches!(
+            ty.canonicalize(),
+            PResolvedType::Bool | PResolvedType::Any | PResolvedType::Void
+        ) {
+            self.err(
+                format!("{statement} condition must be bool, got {ty}"),
+                cond.span(),
+            );
+        }
+    }
+
     fn check_stmt(
         &mut self,
         stmt: &Stmt,
@@ -1251,13 +1272,7 @@ impl<'a> TypeChecker<'a> {
                 self.infer_expr_type(key, ctx, locals);
             }
             Stmt::While { cond, body, .. } => {
-                let cond_ty = self.infer_expr_type(cond, ctx, locals);
-                if cond_ty != PResolvedType::Bool
-                    && cond_ty != PResolvedType::Any
-                    && cond_ty != PResolvedType::Void
-                {
-                    // Soft check — while condition should be bool
-                }
+                self.check_condition("while", cond, ctx, locals);
                 let loop_ctx = FnContext {
                     in_loop: true,
                     ..FnContext {
@@ -1341,7 +1356,7 @@ impl<'a> TypeChecker<'a> {
                 else_branch,
                 ..
             } => {
-                self.infer_expr_type(cond, ctx, locals);
+                self.check_condition("if", cond, ctx, locals);
                 self.check_stmt(then_branch, ctx, locals);
                 if let Some(eb) = else_branch {
                     self.check_stmt(eb, ctx, locals);

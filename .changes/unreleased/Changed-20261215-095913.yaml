@@ -1,0 +1,3 @@
+kind: Changed
+body: The condition of an `if` or `while` statement must be a `bool`, as in P, and Party reports one that is not at the condition. A typedef of `bool` counts as a `bool`. Before, Party accepted any condition.
+time: 2026-12-15T09:59:13.585817+01:00
