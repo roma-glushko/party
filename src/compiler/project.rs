@@ -25,27 +25,37 @@ pub fn project_file(path: &Path) -> Option<PathBuf> {
 
 /// The source files of the program at `path`: `path` itself when it names a `.p`
 /// file, those its project file lists, in P's order, or without one, the `.p` files
-/// in the directory `path`. Files in a directory are taken in name order, not in the
-/// order the file system lists them.
+/// in the directory `path` and in the directories directly inside it, where P looks
+/// for them too. Files in a directory are taken in name order, not in the order the
+/// file system lists them.
 pub fn source_files(path: &Path) -> Result<Vec<PathBuf>, CompileError> {
     if has_extension(path, "p") && path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    let files: Vec<PathBuf> = match project_file(path) {
+    match project_file(path) {
         Some(project) => {
             let mut files = IndexSet::new();
             add_project_inputs(&project, &mut files, &mut HashSet::new())?;
-            files.into_iter().collect()
+            if files.is_empty() {
+                return Err(CompileError::new(format!(
+                    "{} lists no .p files",
+                    project.display()
+                )));
+            }
+            Ok(files.into_iter().collect())
         }
-        None => p_files_in(path, false),
-    };
-    if files.is_empty() {
-        return Err(CompileError::new(format!(
-            "No .p files found in {}",
-            path.display()
-        )));
+        None => {
+            let files = p_files_in(path, 1);
+            if files.is_empty() {
+                return Err(CompileError::new(format!(
+                    "No .p files found in {} or in the directories directly inside it. \
+                     A .pproj project file there can list .p files in other directories.",
+                    path.display()
+                )));
+            }
+            Ok(files)
+        }
     }
-    Ok(files)
 }
 
 /// Hidden files, such as the `._name.p` metadata macOS leaves next to a copied
@@ -81,7 +91,7 @@ fn add_project_inputs(
         for entry in elements(inputs, "PFile") {
             let path = normalize(&dir.join(unescape(entry.trim())));
             if path.is_dir() {
-                files.extend(p_files_in(&path, true));
+                files.extend(p_files_in(&path, usize::MAX));
             } else if has_extension(&path, "p") && path.is_file() {
                 files.insert(path);
             }
@@ -101,16 +111,16 @@ fn add_project_inputs(
     Ok(())
 }
 
-/// The `.p` files in `dir`, and below it when `recursive`, sorted by path, leaving
-/// out hidden files and directories as P does.
-fn p_files_in(dir: &Path, recursive: bool) -> Vec<PathBuf> {
+/// The `.p` files in `dir` and in the directories at most `depth` levels below it,
+/// sorted by path, leaving out hidden files and directories as P does.
+fn p_files_in(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_p_files(dir, recursive, &mut files);
+    collect_p_files(dir, depth, &mut files);
     files.sort();
     files
 }
 
-fn collect_p_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
+fn collect_p_files(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -121,8 +131,8 @@ fn collect_p_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
         }
         // A symlinked directory is not entered, so a link to an ancestor cannot loop.
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if recursive {
-                collect_p_files(&path, true, files);
+            if depth > 0 {
+                collect_p_files(&path, depth - 1, files);
             }
         } else if has_extension(&path, "p") && path.is_file() {
             files.push(path);

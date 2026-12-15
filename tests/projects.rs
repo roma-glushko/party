@@ -122,6 +122,49 @@ fn a_project_is_the_files_its_pproj_lists() {
 }
 
 #[test]
+fn without_a_project_file_the_folders_directly_inside_are_searched_too() {
+    // As P does when it finds no .pproj: the folder's own .p files and those one folder down,
+    // but none deeper.
+    let dir = Scratch::new("no-pproj-layout");
+    dir.write("PSrc/Main.p", MAIN)
+        .write("PSpec/Spec.p", "event eSeen;\n")
+        .write("PTst/Test.p", "event eDone;\n")
+        .write("Top.p", "event eTop;\n")
+        .write("PSrc/nested/Deep.p", "not P\n");
+    let files = party::compiler::project::source_files(dir.path()).unwrap();
+    assert_eq!(
+        relative_names(&dir, &files),
+        ["PSpec/Spec.p", "PSrc/Main.p", "PTst/Test.p", "Top.p"]
+    );
+    assert!(errors(dir.path()).is_empty(), "{:?}", errors(dir.path()));
+}
+
+#[test]
+fn a_program_without_p_files_is_an_error_that_says_where_party_looked() {
+    let dir = Scratch::new("no-p-files");
+    dir.write("models/PSrc/Main.p", MAIN);
+    let error = party::compiler::project::source_files(dir.path()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "No .p files found in {} or in the directories directly inside it. \
+             A .pproj project file there can list .p files in other directories.",
+            dir.path().display()
+        )
+    );
+
+    dir.write("App.pproj", "<Project><InputFiles></InputFiles></Project>");
+    let error = party::compiler::project::source_files(dir.path()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} lists no .p files",
+            dir.path().join("App.pproj").display()
+        )
+    );
+}
+
+#[test]
 fn included_projects_are_found_relative_to_the_including_project() {
     // Timer is included twice under different paths, and includes App back:
     // it is still read once, so nothing is declared twice.

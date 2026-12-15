@@ -113,7 +113,7 @@ party verify <path> [options]        Run model checking
 party verify <path> --replay f.prun  Replay a saved schedule
 ```
 
-`<path>` is a `.p` file, a directory of `.p` files, or a P project: a directory with a `.pproj` file, or the `.pproj` file itself.
+`<path>` is a `.p` file, a P project (a directory with a `.pproj` file, or the `.pproj` file itself), or a directory without a `.pproj`. Like P, Party then takes the `.p` files in that directory and in the directories directly inside it, such as `PSrc/`, `PSpec/` and `PTst/`.
 
 `party format` leaves files that use PVerifier syntax (proofs, invariants, `pure` functions, contracts) unchanged and reports an error, since it cannot print that syntax yet.
 

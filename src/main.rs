@@ -466,11 +466,7 @@ fn run_compile(path: &Path) -> Option<CompiledProgram> {
 
 fn run_format(path: &Path, check: bool) -> i32 {
     let files = match party::compiler::project::source_files(path) {
-        Ok(files) if !files.is_empty() => files,
-        Ok(_) => {
-            eprintln!("No .p files found at {}", path.display());
-            return 1;
-        }
+        Ok(files) => files,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
