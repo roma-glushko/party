@@ -1,0 +1,3 @@
+kind: Changed
+body: '`party format` keeps the line breaks you put inside a declaration, statement or header, such as a long `assert`, event payload type or `test` declaration split over several lines, and indents each continuation line as you did relative to the first. Before, it joined each of them into a single line, however long.'
+time: 2026-12-15T19:03:05.775345+01:00

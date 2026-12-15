@@ -919,6 +919,111 @@ fun Foreign2(): int;
 }
 
 #[test]
+fn line_breaks_inside_a_construct_are_kept() {
+    // Declarations, headers and statements keep the lines the author split them into, each
+    // continuation line indented as in the source.
+    let source = "\
+event eWrite: (sender: machine, id: int, key: int,
+  value: int);
+
+type tPair = (first: int,
+  second: int);
+
+fun Matches(stored: int, wanted: int,
+  fallback: int): bool {
+  return stored == wanted ||
+    stored == fallback;
+}
+
+machine Store {
+  var pending: map[int,
+    seq[int]];
+
+  start state Serving {
+    on eWrite do (request: (sender: machine, id: int, key: int,
+      value: int)) {
+      if (request.key != 0 &&
+          request.value != 0) {
+        send request.sender, eWrite, (sender = this, id = request.id, key = request.key,
+          value = request.value);
+      }
+      assert request.id >= 0, format(\"store {0} got a negative id {1} from {2}\",
+        this, request.id, request.sender);
+      send request.sender, eWrite, (
+        sender = this,
+        id = 1,
+        key = 2,
+        value = 3
+      );
+      if (request.id > 0)
+        pending[request.id] = default(seq[int]);
+    }
+  }
+}
+
+test tcOneStore [main = Store]:
+  assert WritesInOrder, NoLostWrite,
+    ValuesConverge in
+  { Store, Client };
+";
+    assert_eq!(format_checked(source), source);
+}
+
+#[test]
+fn continuation_lines_keep_their_indentation_relative_to_the_first_line() {
+    // Relative to the first line, an odd indentation rounds up to a whole step of two spaces, and
+    // a tab reaches the next multiple of four columns.
+    let input = "\
+machine M {
+    start state S {
+        entry {
+            send this, eRequest,
+                1;
+            assert true,
+               \"odd\";
+\t\t\tassert false,
+\t\t\t\t\"tab\";
+        }
+    }
+}
+";
+    let expected = "\
+machine M {
+  start state S {
+    entry {
+      send this, eRequest,
+          1;
+      assert true,
+          \"odd\";
+      assert false,
+          \"tab\";
+    }
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn a_construct_whose_tokens_change_stays_on_one_line() {
+    // The formatter adds the parentheses around what `-=` removes, so the printed tokens are not
+    // the source's, and it cannot tell where the source's line breaks go.
+    let input = "\
+machine M {
+  var s: set[int];
+  start state S {
+    entry {
+      s -=
+        1;
+    }
+  }
+}
+";
+    let output = format_checked(input);
+    assert!(output.contains("\n      s -= (1);\n"), "{output}");
+}
+
+#[test]
 fn format_idempotent_on_testdata() {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     let file = testdata.join("Integration/Correct/PingPong/PingPong.p");
@@ -1191,9 +1296,11 @@ machine M {
   start state S {
     entry {
       // first
-      x = Add(1, 2);  // after
+      x = Add(1,
+              2);  // after
       // positive
-      if (x > 0 && x < 10) {  // small
+      if (x > 0 &&
+          x < 10) {  // small
         x = 0;
       }
     }

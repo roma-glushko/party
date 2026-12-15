@@ -8,20 +8,22 @@
 //!   closes a block. Machines, states and functions with a body get one around them, and so does
 //!   the first handler (on/defer/ignore) after entry/exit.
 //! - Empty bodies on one line: `on E do { }`; a body with statements gets lines of its own
+//! - A declaration, statement or header keeps the line breaks of the source, and each of its
+//!   lines keeps its indentation relative to its first: the formatter neither joins nor wraps
+//!   lines.
 //! - Machine members grouped: variables, then states, then functions
 //!
 //! Comments are preserved from the original source (`format_program_with_source`):
 //! - A comment on a line of its own stays on a line of its own, just before the code that
 //!   followed it, or just before the closing `}` when nothing follows it in its block.
 //! - An end-of-line comment stays at the end of the line of the code it followed.
-//! - A comment inside a construct that is printed on a single line (a declaration or statement
-//!   split over several source lines) moves onto a line of its own just before the construct,
-//!   or to the end of the line when the construct starts in the middle of a line.
+//! - A comment inside a declaration, statement or header moves onto a line of its own just
+//!   before it, or to the end of the line when it starts in the middle of a line.
 //! - Comments stay with their machine member when members are regrouped.
 //! - A `//` comment always ends its line: no code is ever printed after it.
 
 use super::ast::*;
-use super::token::Span;
+use super::token::{Span, SpannedToken};
 
 /// Format `program`, re-inserting the comments of `source`, the text it was
 /// parsed from. Fails with the span of the first PVerifier construct, which
@@ -65,20 +67,20 @@ impl Comment {
 /// Extract all comments from `source`, in source order.
 ///
 /// The lexer skips nothing but whitespace and comments, so the comments are exactly what is
-/// left in the gaps between its tokens. A source that does not lex is scanned as a whole with
-/// the same rules.
-fn extract_comments(source: &str) -> Vec<Comment> {
+/// left in the gaps between its `tokens`. A source that does not lex (`None`) is scanned as a
+/// whole with the same rules.
+fn extract_comments(source: &str, tokens: Option<&[SpannedToken]>) -> Vec<Comment> {
     let mut comments = Vec::new();
-    match super::lexer::lex(source) {
-        Ok(tokens) => {
+    match tokens {
+        Some(tokens) => {
             let mut pos = 0;
-            for tok in &tokens {
+            for tok in tokens {
                 scan_comments(source, pos, tok.span.start, false, &mut comments);
                 pos = tok.span.end;
             }
             scan_comments(source, pos, source.len(), false, &mut comments);
         }
-        Err(_) => scan_comments(source, 0, source.len(), true, &mut comments),
+        None => scan_comments(source, 0, source.len(), true, &mut comments),
     }
     comments
 }
@@ -185,6 +187,11 @@ struct Formatter<'a> {
     output: String,
     indent: usize,
     source: &'a str,
+    /// The tokens of `source`: none when it does not lex.
+    tokens: Vec<SpannedToken>,
+    /// A statement printed on one line is being printed: it breaks its line where the source
+    /// does, the statements inside it included.
+    in_line: bool,
     comments: Vec<Comment>,
     /// `claimed[i]`: `comments[i]` has been written, or queued in `pending`.
     claimed: Vec<bool>,
@@ -196,11 +203,14 @@ struct Formatter<'a> {
 
 impl<'a> Formatter<'a> {
     fn new(source: &'a str) -> Self {
-        let comments = extract_comments(source);
+        let tokens = super::lexer::lex(source);
+        let comments = extract_comments(source, tokens.as_deref().ok());
         Self {
             output: String::new(),
             indent: 0,
             source,
+            tokens: tokens.unwrap_or_default(),
+            in_line: false,
             claimed: vec![false; comments.len()],
             comments,
             pending: Vec::new(),
@@ -262,6 +272,52 @@ impl<'a> Formatter<'a> {
     fn current_line_is_blank(&self) -> bool {
         let line_start = self.output.rfind('\n').map_or(0, |i| i + 1);
         self.output[line_start..].bytes().all(|b| b == b' ')
+    }
+
+    /// Break the line of a construct printed on one line, from `out_start` in the output and
+    /// `lo..hi` in the source, where the source breaks it: before each token that starts a line
+    /// there. Each new line keeps its indentation relative to the construct's first line, rounded
+    /// up to whole steps of two spaces. When the printed tokens are not the source's, as when
+    /// the formatter adds parentheses, nothing tells where the breaks go: the line stays whole.
+    fn keep_line_breaks(&mut self, lo: usize, hi: usize, out_start: usize) {
+        if self.in_line {
+            return;
+        }
+        let first = self.tokens.partition_point(|t| t.span.start < lo);
+        let source = &self.tokens[first..];
+        let source = &source[..source.partition_point(|t| t.span.start < hi)];
+        let breaks: Vec<usize> = (1..source.len())
+            .filter(|&i| {
+                self.source[source[i - 1].span.end..source[i].span.start].contains(['\n', '\r'])
+            })
+            .collect();
+        if breaks.is_empty() {
+            return;
+        }
+        let printed = &self.output[out_start..];
+        let Ok(tokens) = super::lexer::lex(printed) else {
+            return;
+        };
+        let same = tokens.len() == source.len()
+            && tokens.iter().zip(source).all(|(p, s)| p.kind == s.kind);
+        // A line break inside a string literal would throw the line's indentation off.
+        if !same || printed.contains(['\n', '\r']) {
+            return;
+        }
+        let base = indentation(self.source, source[0].span.start);
+        let out_base = indentation(&self.output, out_start);
+        let mut text = String::with_capacity(printed.len() + 8 * breaks.len());
+        let mut copied = 0;
+        for i in breaks {
+            let relative = indentation(self.source, source[i].span.start).saturating_sub(base);
+            text.push_str(&printed[copied..tokens[i - 1].span.end]);
+            text.push('\n');
+            text.push_str(&" ".repeat(out_base + relative.next_multiple_of(2)));
+            copied = tokens[i].span.start;
+        }
+        text.push_str(&printed[copied..]);
+        self.output.truncate(out_start);
+        self.output.push_str(&text);
     }
 
     // ---- Comments ----
@@ -419,8 +475,8 @@ impl<'a> Formatter<'a> {
         bytes.len()
     }
 
-    /// Comments inside `lo..hi`, a construct printed on one line: on lines of their own before
-    /// it when it starts a line, otherwise at the end of the line.
+    /// Comments inside `lo..hi`, a construct that is printed without them: on lines of their own
+    /// before it when it starts a line, otherwise at the end of the line.
     fn inner_comments(&mut self, lo: usize, hi: usize) {
         let comments = self.comments_in(lo, hi);
         if comments.is_empty() {
@@ -560,11 +616,6 @@ impl<'a> Formatter<'a> {
 
             let out_start = self.output.len();
             self.fmt_top_decl(decl);
-            // A printer may end its own line; take the line break back so that the
-            // declaration's end-of-line comments can follow it.
-            if self.output.len() > out_start && self.output.ends_with('\n') {
-                self.output.pop();
-            }
             self.rescue_comments(decl_span(decl), out_start);
             self.pend(std::mem::take(&mut gaps.trailing[k]));
         }
@@ -584,14 +635,17 @@ impl<'a> Formatter<'a> {
     }
 
     fn fmt_top_decl(&mut self, decl: &TopDecl) {
-        if !matches!(
+        // Machines and functions print their own header and body; any other declaration is
+        // printed on one line, with the comments inside it on lines of their own before it.
+        let one_line = !matches!(
             decl,
             TopDecl::MachineDecl(_) | TopDecl::SpecMachineDecl(_) | TopDecl::FunDecl(_)
-        ) {
-            // Printed on one line: comments inside go on lines of their own before it.
-            let span = decl_span(decl);
+        );
+        let span = decl_span(decl);
+        if one_line {
             self.inner_comments(span.start, span.end);
         }
+        let out_start = self.output.len();
         match decl {
             TopDecl::TypeDef(td) => self.fmt_typedef(td),
             TopDecl::EnumTypeDef(e) => self.fmt_enum(e),
@@ -604,6 +658,9 @@ impl<'a> Formatter<'a> {
             TopDecl::TestDecl(t) => self.fmt_test(t),
             TopDecl::ImplementationDecl(i) => self.fmt_implementation(i),
             TopDecl::GlobalParamDecl(g) => self.fmt_global_param(g),
+        }
+        if one_line {
+            self.keep_line_breaks(span.start, span.end, out_start);
         }
     }
 
@@ -731,7 +788,6 @@ impl<'a> Formatter<'a> {
         self.push(": ");
         self.fmt_type(&g.ty);
         self.push(";");
-        self.newline();
     }
 
     // ---- Machine ----
@@ -739,6 +795,7 @@ impl<'a> Formatter<'a> {
     fn fmt_machine(&mut self, m: &MachineDecl) {
         let lbrace = self.find_code_byte(m.span.start, b'{');
         self.header_comments(m.span.start, lbrace);
+        let out_start = self.output.len();
         if m.is_spec {
             self.push("spec ");
             self.push(&m.name);
@@ -765,6 +822,7 @@ impl<'a> Formatter<'a> {
             self.push(&sends.join(", "));
             self.push(";");
         }
+        self.keep_line_breaks(m.span.start, lbrace, out_start);
 
         self.push(" {");
         self.indent += 1;
@@ -806,11 +864,13 @@ impl<'a> Formatter<'a> {
 
     fn fmt_var_decl(&mut self, v: &VarDecl) {
         self.inner_comments(v.span.start, v.span.end);
+        let out_start = self.output.len();
         self.push("var ");
         self.push(&v.names.join(", "));
         self.push(": ");
         self.fmt_type(&v.ty);
         self.push(";");
+        self.keep_line_breaks(v.span.start, v.span.end, out_start);
     }
 
     // ---- State ----
@@ -866,10 +926,14 @@ impl<'a> Formatter<'a> {
 
     fn fmt_state_item(&mut self, item: &StateBodyItem) {
         let span = state_item_span(item);
-        match state_item_body(item) {
-            Some(body) => self.header_comments(span.start, body.span.start),
+        let body = state_item_body(item);
+        // The header: all of the item but its body.
+        let header_end = body.map_or(span.end, |body| body.span.start);
+        match body {
+            Some(_) => self.header_comments(span.start, header_end),
             None => self.inner_comments(span.start, span.end),
         }
+        let out_start = self.output.len();
         match item {
             StateBodyItem::Entry(ee) => {
                 self.push("entry");
@@ -878,7 +942,7 @@ impl<'a> Formatter<'a> {
                     self.push(fun_name);
                     self.push(";");
                 } else if let Some(handler) = &ee.anon_handler {
-                    self.fmt_handler_params_and_body(&handler.param, &handler.body);
+                    self.fmt_handler_param(&handler.param);
                 }
             }
             StateBodyItem::Exit(ee) => {
@@ -887,9 +951,6 @@ impl<'a> Formatter<'a> {
                     self.push(" ");
                     self.push(fun_name);
                     self.push(";");
-                } else if let Some(handler) = &ee.anon_handler {
-                    self.push(" ");
-                    self.fmt_body_inline_or_block(&handler.body);
                 }
             }
             StateBodyItem::Defer(events, _) => {
@@ -911,7 +972,7 @@ impl<'a> Formatter<'a> {
                     self.push(fun_name);
                     self.push(";");
                 } else if let Some(handler) = &on.anon_handler {
-                    self.fmt_handler_params_and_body(&handler.param, &handler.body);
+                    self.fmt_handler_param(&handler.param);
                 }
             }
             StateBodyItem::OnEventGotoState(on) => {
@@ -925,15 +986,20 @@ impl<'a> Formatter<'a> {
                     self.push(";");
                 } else if let Some(handler) = &on.with_anon_handler {
                     self.push(" with");
-                    self.fmt_handler_params_and_body(&handler.param, &handler.body);
+                    self.fmt_handler_param(&handler.param);
                 } else {
                     self.push(";");
                 }
             }
         }
+        self.keep_line_breaks(span.start, header_end, out_start);
+        if let Some(body) = body {
+            self.push(" ");
+            self.fmt_body_inline_or_block(body);
+        }
     }
 
-    fn fmt_handler_params_and_body(&mut self, param: &Option<FunParam>, body: &FunctionBody) {
+    fn fmt_handler_param(&mut self, param: &Option<FunParam>) {
         if let Some(p) = param {
             self.push(" (");
             self.push(&p.name);
@@ -941,8 +1007,6 @@ impl<'a> Formatter<'a> {
             self.fmt_type(&p.ty);
             self.push(")");
         }
-        self.push(" ");
-        self.fmt_body_inline_or_block(body);
     }
 
     /// A body that does nothing goes on one line, `{ }`, unless it holds comments.
@@ -958,10 +1022,13 @@ impl<'a> Formatter<'a> {
     // ---- Function ----
 
     fn fmt_fun(&mut self, f: &FunDecl) {
+        // The header: all of the function but its body.
+        let header_end = f.body.as_ref().map_or(f.span.end, |body| body.span.start);
         match &f.body {
-            Some(body) => self.header_comments(f.span.start, body.span.start),
+            Some(_) => self.header_comments(f.span.start, header_end),
             None => self.inner_comments(f.span.start, f.span.end),
         }
+        let out_start = self.output.len();
         self.push("fun ");
         self.push(&f.name);
         self.push("(");
@@ -982,11 +1049,13 @@ impl<'a> Formatter<'a> {
             self.push(" creates ");
             self.push(interface);
         }
+        if f.body.is_none() {
+            self.push(";");
+        }
+        self.keep_line_breaks(f.span.start, header_end, out_start);
         if let Some(body) = &f.body {
             self.push(" ");
             self.fmt_function_body(body);
-        } else {
-            self.push(";");
         }
     }
 
@@ -1023,10 +1092,15 @@ impl<'a> Formatter<'a> {
     // ---- Statements ----
 
     fn fmt_stmt(&mut self, stmt: &Stmt) {
-        if prints_on_one_line(stmt) {
-            let span = stmt_span(stmt);
+        let span = stmt_span(stmt);
+        // The outermost statement printed on one line breaks its line where the source does,
+        // the statements inside it included.
+        let whole_line = prints_on_one_line(stmt) && !self.in_line;
+        if whole_line {
             self.inner_comments(span.start, span.end);
+            self.in_line = true;
         }
+        let out_start = self.output.len();
         match stmt {
             Stmt::Compound(stmts, span) => self.fmt_block(*span, &[], stmts),
             Stmt::Assert { expr, message, .. } => {
@@ -1100,10 +1174,14 @@ impl<'a> Formatter<'a> {
                 self.push(");");
             }
             Stmt::While { cond, body, span } => {
-                self.header_comments(span.start, stmt_span(body).start);
+                let body_start = stmt_span(body).start;
+                self.header_comments(span.start, body_start);
+                let header = self.output.len();
                 self.push("while (");
                 self.fmt_expr(cond);
-                self.push(") ");
+                self.push(")");
+                self.keep_line_breaks(span.start, body_start, header);
+                self.push(" ");
                 self.fmt_stmt(body);
             }
             Stmt::Foreach {
@@ -1112,12 +1190,16 @@ impl<'a> Formatter<'a> {
                 body,
                 span,
             } => {
-                self.header_comments(span.start, stmt_span(body).start);
+                let body_start = stmt_span(body).start;
+                self.header_comments(span.start, body_start);
+                let header = self.output.len();
                 self.push("foreach (");
                 self.push(item);
                 self.push(" in ");
                 self.fmt_expr(collection);
-                self.push(") ");
+                self.push(")");
+                self.keep_line_breaks(span.start, body_start, header);
+                self.push(" ");
                 self.fmt_stmt(body);
             }
             Stmt::If {
@@ -1128,9 +1210,12 @@ impl<'a> Formatter<'a> {
             } => {
                 let then_span = stmt_span(then_branch);
                 self.header_comments(span.start, then_span.start);
+                let header = self.output.len();
                 self.push("if (");
                 self.fmt_expr(cond);
-                self.push(") ");
+                self.push(")");
+                self.keep_line_breaks(span.start, then_span.start, header);
+                self.push(" ");
                 self.fmt_stmt(then_branch);
                 if let Some(eb) = else_branch {
                     // Comments around `else` go to the end of the `} else {` line.
@@ -1209,17 +1294,26 @@ impl<'a> Formatter<'a> {
                 self.pend(std::mem::take(&mut gaps.open_trailing));
                 for (k, case) in cases.iter().enumerate() {
                     self.begin_item(item_sep(k), &gaps.leading[k], case.span.start);
-                    self.header_comments(case.span.start, case.handler.body.span.start);
+                    let body = &case.handler.body;
+                    self.header_comments(case.span.start, body.span.start);
+                    let header = self.output.len();
                     self.push("case ");
                     self.push(&case.events.join(", "));
                     self.push(" :");
-                    self.fmt_handler_params_and_body(&case.handler.param, &case.handler.body);
+                    self.fmt_handler_param(&case.handler.param);
+                    self.keep_line_breaks(case.span.start, body.span.start, header);
+                    self.push(" ");
+                    self.fmt_body_inline_or_block(body);
                     self.pend(std::mem::take(&mut gaps.trailing[k]));
                 }
                 self.close_block(&gaps.dangling, cases.is_empty());
             }
             // Blocks leave empty statements out; elsewhere (`if (c) ;`) the `;` is the body.
             Stmt::NoStmt(_) => self.push(";"),
+        }
+        if whole_line {
+            self.in_line = false;
+            self.keep_line_breaks(span.start, span.end, out_start);
         }
     }
 
@@ -1530,7 +1624,6 @@ impl<'a> Formatter<'a> {
             self.fmt_mod_expr(abstraction);
         }
         self.push(";");
-        self.newline();
     }
 
     fn fmt_implementation(&mut self, i: &ImplementationDecl) {
@@ -1557,6 +1650,21 @@ fn is_block(decl: &TopDecl) -> bool {
         TopDecl::FunDecl(f) => f.body.is_some(),
         _ => false,
     }
+}
+
+/// The width of the indentation of the line of `text` that holds `pos`, with tab stops every
+/// four columns.
+fn indentation(text: &str, pos: usize) -> usize {
+    let line_start = text[..pos].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let mut width = 0;
+    for b in text[line_start..].bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width = (width / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    width
 }
 
 /// The separator before the `k`th item of a list whose items keep the source's blank lines.
