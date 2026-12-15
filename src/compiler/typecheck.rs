@@ -2198,9 +2198,14 @@ impl<'a> TypeChecker<'a> {
                 {
                     return ty.clone();
                 }
-                // If not a local/field, check if it's an event (cannot assign to events)
-                if self.events.contains_key(name) {
+                // Only a variable can be assigned: as in P, a global param cannot,
+                // nor an event, nor a name that is not declared at all.
+                if self.global_params.contains_key(name) {
+                    self.err(format!("cannot modify global param '{name}'"), *span);
+                } else if self.events.contains_key(name) {
                     self.err(format!("cannot assign to event '{name}'"), *span);
+                } else {
+                    self.err(format!("undefined variable '{name}'"), *span);
                 }
                 PResolvedType::Any
             }

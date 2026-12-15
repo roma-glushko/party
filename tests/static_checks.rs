@@ -661,3 +661,51 @@ fn aliases_of_other_types_are_still_rejected_there() {
         ]
     );
 }
+
+// ---- Assignments: only a variable can be assigned, as in P ----
+
+#[test]
+fn assigning_a_name_that_is_not_declared_is_rejected() {
+    // Each form of assignment needs a declared variable, as reading one does.
+    let errs = errors(&["
+        fun F() { x = 1; y += (0, 1); z.f = 1; }
+        machine Main { start state S { } }
+    "]);
+    assert_eq!(
+        errs,
+        [
+            "undefined variable 'x'",
+            "undefined variable 'y'",
+            "undefined variable 'z'"
+        ]
+    );
+}
+
+#[test]
+fn assigning_a_global_param_is_rejected() {
+    assert_single_error(
+        &["
+        param g: int;
+        machine Main { start state S { entry { g = 2; } } }
+        "],
+        "cannot modify global param 'g'",
+    );
+}
+
+#[test]
+fn assigning_locals_parameters_and_fields_is_accepted() {
+    assert_ok(&["
+        machine Main {
+            var count: int;
+            var items: seq[int];
+            fun Add(n: int) {
+                var total: int;
+                total = n;
+                n = total;
+                count = count + n;
+                items += (0, n);
+            }
+            start state S { entry (first: int) { first = first + 1; Add(first); } }
+        }
+    "]);
+}
