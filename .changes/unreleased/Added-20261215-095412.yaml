@@ -1,3 +1,0 @@
-kind: Added
-body: '`party lint` and `party verify` accept a P project, given its folder or its `.pproj` file, and load the files it lists: those under `<InputFiles>`, with folders searched recursively, and those of the projects named by `<IncludeProject>`. Before, Party read only the `.p` files directly in the given folder, so a project with the usual PSrc, PSpec and PTst layout failed with "No .p files found".'
-time: 2026-12-15T09:54:12.465375+01:00

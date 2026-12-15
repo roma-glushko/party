@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`party lint` now rejects an exit handler or transition function (`on E goto S with F`) that raises an event or changes state, including through the functions it calls, as P does. Before, only a `raise` or `goto` written in the handler itself was caught, and it was reported twice.'
-time: 2026-12-15T10:11:32.5802+01:00

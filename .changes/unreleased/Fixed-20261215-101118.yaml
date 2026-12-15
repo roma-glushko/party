@@ -1,3 +1,0 @@
-kind: Fixed
-body: Replaying a schedule with `--replay` now reproduces bugs that depend on `choose`. Before, schedules did not record what `choose` returned, so a replay could miss the bug.
-time: 2026-12-15T10:11:18.568175+01:00

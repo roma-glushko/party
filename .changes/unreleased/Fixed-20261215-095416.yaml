@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Compile errors name the file they are in, as `file:line:col: message`. Before, an error in any file but the first pointed to a line and column in the wrong place, and errors about machines and states had no location at all.'
-time: 2026-12-15T09:54:16.283332+01:00

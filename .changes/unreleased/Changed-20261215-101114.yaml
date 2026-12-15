@@ -1,3 +1,0 @@
-kind: Changed
-body: Schedule files saved by earlier versions of Party can no longer be replayed. Run `party verify` again to save a new one.
-time: 2026-12-15T10:11:14.568985+01:00

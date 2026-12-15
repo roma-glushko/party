@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`party lint` now rejects nondeterministic choices (`$`, `$$` and `choose`) in spec monitors, including in the functions they call, as P does. Before, they were accepted.'
-time: 2026-12-15T10:11:33.577249+01:00

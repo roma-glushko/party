@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`party format` keeps `refines` in refinement test declarations. Before, it dropped it, which turned the test into a plain one.'
-time: 2026-12-15T10:11:38.575512+01:00

@@ -1,3 +1,0 @@
-kind: Changed
-body: '`party verify` saves a bug''s schedule as `<test>.prun` in the project directory, and `--replay` replays it against the test it was recorded for. Before, the schedule was saved as `<project>.prun` next to the project directory.'
-time: 2026-12-15T10:11:13.582486+01:00

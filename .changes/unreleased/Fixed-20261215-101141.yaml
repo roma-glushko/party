@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`party format` leaves files that use PVerifier syntax (proofs, invariants, `pure` functions and contracts) unchanged, and reports an error. Before, it replaced that syntax with `type _pverifier;`.'
-time: 2026-12-15T10:11:41.582097+01:00

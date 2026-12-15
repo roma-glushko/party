@@ -1,3 +1,0 @@
-kind: Fixed
-body: A spec monitor now observes each sent event once. Before, it observed every sent event twice.
-time: 2026-12-15T10:11:20.582371+01:00
