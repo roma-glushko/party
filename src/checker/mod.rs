@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::compiler::CompiledProgram;
 use program::ProgramIndex;
 use runtime::{RunOptions, Runtime};
-use scheduler::{Chooser, DfsScheduler};
+use scheduler::{Chooser, DfsScheduler, PctScheduler};
 use testcase::TestCase;
 use trace::{Schedule, TraceEvent};
 
@@ -31,6 +31,11 @@ pub enum Strategy {
     /// Systematic depth-first exploration of every choice, including which
     /// machine runs at each `send` and `new`.
     Dfs,
+    /// Probabilistic concurrency testing, as upstream P's `--sch-pct`:
+    /// machines run in a random priority order that changes a few times per
+    /// run. Finds bugs that need a few specific preemptions more reliably
+    /// than random choices.
+    Pct,
 }
 
 impl std::str::FromStr for Strategy {
@@ -41,8 +46,9 @@ impl std::str::FromStr for Strategy {
             "hybrid" => Ok(Strategy::Hybrid),
             "random" => Ok(Strategy::Random),
             "dfs" => Ok(Strategy::Dfs),
+            "pct" => Ok(Strategy::Pct),
             other => Err(format!(
-                "unknown strategy '{other}' (expected hybrid, random or dfs)"
+                "unknown strategy '{other}' (expected hybrid, random, dfs or pct)"
             )),
         }
     }
@@ -58,6 +64,8 @@ pub struct CheckConfig {
     /// Scheduling steps per run.
     pub max_steps: usize,
     pub strategy: Strategy,
+    /// Priority changes per PCT run.
+    pub priority_changes: usize,
 }
 
 impl Default for CheckConfig {
@@ -67,6 +75,7 @@ impl Default for CheckConfig {
             iterations: 200,
             max_steps: runtime::DEFAULT_MAX_STEPS,
             strategy: Strategy::Hybrid,
+            priority_changes: 3,
         }
     }
 }
@@ -177,10 +186,11 @@ fn check_case(
     progress: &mut CheckResult,
 ) -> Result<(), Box<CheckResult>> {
     let n = config.iterations;
-    let (dfs_runs, random_runs) = match config.strategy {
-        Strategy::Hybrid => (n / 2, n - n / 2),
-        Strategy::Random => (0, n),
-        Strategy::Dfs => (n, 0),
+    let (dfs_runs, pct_runs, random_runs) = match config.strategy {
+        Strategy::Hybrid => (n / 2, 0, n - n / 2),
+        Strategy::Random => (0, 0, n),
+        Strategy::Dfs => (n, 0, 0),
+        Strategy::Pct => (0, n, 0),
     };
     let mut run = |chooser: Chooser, preemptive: bool| {
         let options = RunOptions {
@@ -222,6 +232,15 @@ fn check_case(
             );
             break;
         }
+    }
+
+    let mut pct = PctScheduler::new(config.priority_changes);
+    for _ in 0..pct_runs {
+        let Chooser::Pct(next) = run(Chooser::Pct(pct), true)?.into_chooser() else {
+            unreachable!("a run keeps the chooser it was given");
+        };
+        pct = next;
+        pct.prepare_for_next_iteration();
     }
 
     for i in 0..random_runs {
