@@ -23,10 +23,14 @@ pub fn project_file(path: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-/// The source files of the program at `path`: those its project file lists, in
-/// P's order, or without one, the `.p` files in the directory `path`. Files in a
-/// directory are taken in name order, not in the order the file system lists them.
+/// The source files of the program at `path`: `path` itself when it names a `.p`
+/// file, those its project file lists, in P's order, or without one, the `.p` files
+/// in the directory `path`. Files in a directory are taken in name order, not in the
+/// order the file system lists them.
 pub fn source_files(path: &Path) -> Result<Vec<PathBuf>, CompileError> {
+    if has_extension(path, "p") && path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
     let files: Vec<PathBuf> = match project_file(path) {
         Some(project) => {
             let mut files = IndexSet::new();

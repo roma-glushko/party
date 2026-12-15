@@ -487,7 +487,7 @@ fn forbidden_operation_reached_through_a_call_from_a_spec_monitor_is_reported() 
         "#]);
     assert!(
         errs.iter()
-            .any(|e| e.contains("cannot send events (in function 'notify'")),
+            .any(|e| e.contains("cannot call 'notify', which can send")),
         "errors:\n{}",
         errs.join("\n")
     );
@@ -526,7 +526,7 @@ fn spec_monitor_calling_a_recursive_function_is_checked_once_per_call_chain() {
         spec Watcher observes E { start state S { on E do { notify_all(null, 2); } } }
         machine Main { start state S { } }
         "#],
-        "cannot send events (in function 'notify_all' called from S)",
+        "spec machine 'Watcher' cannot call 'notify_all', which can send",
     );
 }
 

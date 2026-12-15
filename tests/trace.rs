@@ -4,7 +4,7 @@ fn compile_and_check(source: &str) -> (bool, Vec<String>) {
     let program = parser.parse_program().expect("parse failed");
     let programs = vec![program];
     // Skip type checking for trace tests — go straight to runtime
-    let compiled = party::compiler::CompiledProgram { programs };
+    let compiled = party::compiler::CompiledProgram::from_programs(programs);
 
     let mut rt = party::checker::runtime::Runtime::new(&compiled.programs);
     let result = rt.run();
@@ -218,4 +218,28 @@ fn trace_multi_machine_shows_both() {
         trace.iter().any(|e| e.contains("Worker")),
         "trace should mention Worker"
     );
+}
+
+#[test]
+fn error_lines_name_the_error_once() {
+    let cases = [
+        (
+            "event F; machine Main { start state S { entry { send this, F; } } }",
+            "Main#0(S) ERROR unhandled event 'F' in state 'S' of machine 'Main'",
+        ),
+        (
+            r#"machine Main { start state S { entry { assert false, "boom"; } } }"#,
+            "Main#0(S) ERROR Assertion failed: boom",
+        ),
+        (
+            "event E; spec M observes E { start hot state H { } } \
+             machine Main { start state S { } }",
+            "ERROR liveness violation: monitor 'M' is in hot state 'H' at the end of the run",
+        ),
+    ];
+    for (source, expected) in cases {
+        let (_, trace) = compile_and_check(source);
+        let last = trace.last().expect("a failing run has a trace");
+        assert!(last.ends_with(expected), "{last}");
+    }
 }

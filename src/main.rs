@@ -1,6 +1,10 @@
-use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+use clap::{Parser, Subcommand};
+use party::checker::trace::Schedule;
+use party::checker::{CheckConfig, CheckResult, Strategy};
+use party::compiler::CompiledProgram;
 
 #[derive(Parser)]
 #[command(
@@ -30,11 +34,12 @@ struct Cli {
 enum Command {
     /// Check .p files for parse errors and type errors.
     ///
-    /// Runs the parser and type checker on all .p files in the given
-    /// directory. Reports errors with file, line, and column info.
+    /// Runs the parser and type checker on the project's .p files (all .p
+    /// files below a directory, or those a .pproj file lists). Reports errors
+    /// with file, line, and column info.
     /// Exit code 0 if no errors, 1 if errors found.
     Lint {
-        /// Directory containing .p files, or a .pproj project file
+        /// Directory containing .p files, a .pproj project file, or a .p file
         path: PathBuf,
     },
 
@@ -57,42 +62,43 @@ enum Command {
 
     /// Run formal verification (model checking) on a P program.
     ///
-    /// Systematically explores the state space of the program to
-    /// find assertion violations, deadlocks, and liveness bugs.
-    /// Uses DFS exploration followed by randomized scheduling.
+    /// Explores interleavings of the program's machines and nondeterministic
+    /// choices to find assertion violations, unhandled events, deadlocks and
+    /// liveness bugs. The default strategy runs half the iterations as a
+    /// systematic DFS and the rest randomly.
     ///
-    /// On finding a bug, prints a counterexample trace and saves
-    /// the schedule to a .prun file for deterministic replay.
+    /// On finding a bug, prints a counterexample trace and saves the
+    /// schedule to <test>.prun in the project directory for deterministic
+    /// replay.
     ///
     /// Examples:
     ///   party verify myproject/
     ///   party verify myproject/ -t TestSafety
-    ///   party verify myproject/ --replay bug.prun
+    ///   party verify myproject/ --replay myproject/TestSafety.prun
     Verify {
-        /// Directory containing .p files, or a .pproj project file
+        /// Directory containing .p files, a .pproj project file, or a .p file
         path: PathBuf,
 
-        /// Name of the test case to verify.
-        /// Required when the program defines multiple test cases.
-        /// Use without this flag to list available test cases.
+        /// Name of the test case to verify, or of a parametric test
+        /// declaration to verify all its instances.
+        /// Required when the program declares several tests.
         #[arg(short = 't', long = "testcase", alias = "tc")]
         testcase: Option<String>,
 
-        /// Number of scheduling iterations to explore
-        #[arg(short = 'i', long = "iterations", default_value = "100")]
+        /// Number of runs per test case
+        #[arg(short = 'i', long = "iterations", default_value_t = CheckConfig::default().iterations)]
         iterations: usize,
 
-        /// Maximum scheduling steps per iteration
-        #[arg(short = 's', long = "max-steps", default_value = "10000")]
+        /// Maximum scheduling steps per run
+        #[arg(short = 's', long = "max-steps", default_value_t = CheckConfig::default().max_steps)]
         max_steps: usize,
 
-        /// Scheduling strategy: 'random' or 'dfs'
-        #[arg(long = "strategy", default_value = "random")]
-        strategy: String,
+        /// Exploration strategy: 'hybrid' (DFS, then random), 'random' or 'dfs'
+        #[arg(long = "strategy", default_value = "hybrid")]
+        strategy: Strategy,
 
         /// Replay a saved schedule file (.prun) to reproduce a bug
-        /// deterministically. Schedule files are auto-saved when
-        /// a bug is found.
+        /// deterministically. Schedule files are saved when a bug is found.
         #[arg(long = "replay")]
         replay: Option<PathBuf>,
     },
@@ -119,14 +125,19 @@ fn main() {
     restore_default_sigpipe();
     let _ = env_logger::try_init();
     let cli = Cli::parse();
+    // Print only from this thread, and never while another thread runs: macOS
+    // sends SIGPIPE to the process rather than to the thread that wrote, so
+    // another thread could take the signal while the failed print panics.
+    std::process::exit(run(cli));
+}
 
+fn run(cli: Cli) -> i32 {
     match cli.command {
-        Command::Format { path, check } => {
-            run_format(&path, check);
-        }
-        Command::Lint { path } => {
-            run_compile(&path);
-        }
+        Command::Format { path, check } => run_format(&path, check),
+        Command::Lint { path } => match run_compile(&path) {
+            Some(_) => 0,
+            None => 1,
+        },
         Command::Verify {
             path,
             testcase,
@@ -135,111 +146,182 @@ fn main() {
             strategy,
             replay,
         } => {
-            let program = run_compile(&path);
-
-            // Discover test cases from the program
-            let test_cases = discover_test_cases(&program);
-
-            println!("{SEPARATOR}");
-            if test_cases.is_empty() {
-                println!(".. Checking {}", path.display());
-            } else if test_cases.len() == 1 || testcase.is_some() {
-                let tc_name = testcase.as_deref().unwrap_or_else(|| &test_cases[0]);
-                println!(".. Checking test case: {tc_name}");
-            } else {
-                // Multiple test cases, no specific one selected
-                eprintln!(
-                    "Error: We found '{}' test cases. Please provide a more precise name of the \
-                     test case you wish to check using (--testcase | -tc).",
-                    test_cases.len()
-                );
-                println!("Possible options are:");
-                for tc in &test_cases {
-                    println!("  {tc}");
-                }
-                std::process::exit(1);
-            }
-
-            let start = Instant::now();
-            let result = if let Some(ref replay_path) = replay {
-                println!("Replaying schedule from {} ...", replay_path.display());
-                let schedule =
-                    party::checker::trace::Schedule::load(replay_path).unwrap_or_else(|e| {
-                        eprintln!("Error loading schedule: {e}");
-                        std::process::exit(1);
-                    });
-                let mut rt = party::checker::runtime::Runtime::new(&program.programs);
-                rt.set_schedule(schedule);
-                let run_result = rt.run();
-                party::checker::CheckResult {
-                    ok: run_result.is_ok(),
-                    error: run_result.err().map(|e| e.message),
-                    trace: rt.tracer.events().to_vec(),
-                    schedule: Some(rt.get_schedule()),
-                }
-            } else {
-                println!("Starting model checking ...");
-                println!(
-                    "  Strategy: {strategy}, Iterations: {iterations}, Max steps: {max_steps}"
-                );
-                party::checker::check_with_trace(&program)
+            let Some(program) = run_compile(&path) else {
+                return 1;
             };
-            let elapsed = start.elapsed();
-            println!(
-                "... Model checking completed in {:.2}s",
-                elapsed.as_secs_f64()
-            );
-            if result.ok {
-                println!("... Found 0 bugs.");
-            } else {
-                eprintln!("... Found a bug.");
-                if let Some(ref msg) = result.error {
-                    eprintln!("Error: {msg}");
-                }
-                // Print execution trace for debugging
-                if !result.trace.is_empty() {
-                    eprintln!();
-                    let trace_len = result.trace.len();
-                    let show = 30;
-                    let start_idx = trace_len.saturating_sub(show);
-                    eprintln!(
-                        "=== Counterexample Trace (last {} of {} steps) ===",
-                        trace_len - start_idx,
-                        trace_len
-                    );
-                    if start_idx > 0 {
-                        eprintln!("  ... ({start_idx} earlier steps omitted)");
-                    }
-                    for event in &result.trace[start_idx..] {
-                        eprintln!("  {event}");
-                    }
-                    eprintln!("=== End Trace ===");
-                }
-                // Save schedule for replay (skip if already replaying)
-                if replay.is_none()
-                    && let Some(ref sched) = result.schedule
-                {
-                    let sched_path = path.with_extension("prun");
-                    if let Err(e) = sched.save(&sched_path) {
-                        eprintln!("Warning: could not save schedule: {e}");
-                    } else {
-                        eprintln!("Schedule saved to: {}", sched_path.display());
-                        eprintln!(
-                            "Replay with: party verify {} --replay {}",
-                            path.display(),
-                            sched_path.display()
-                        );
-                    }
-                }
-                println!("{SEPARATOR}");
-                std::process::exit(1);
+            let config = CheckConfig {
+                test_case: testcase,
+                iterations,
+                max_steps,
+                strategy,
+            };
+            match replay {
+                Some(schedule) => run_replay(&program, &config, &schedule),
+                None => run_verify(&path, &program, config),
             }
-            println!("{SEPARATOR}");
         }
     }
 }
 
-fn run_compile(path: &Path) -> party::compiler::CompiledProgram {
+fn run_verify(path: &Path, program: &CompiledProgram, mut config: CheckConfig) -> i32 {
+    let cases = match party::checker::test_cases(program) {
+        Ok(cases) => cases,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    if config.test_case.is_none() {
+        let mut declarations: Vec<&str> = cases.iter().map(|c| c.declaration.as_str()).collect();
+        declarations.dedup();
+        if let [only] = declarations.as_slice() {
+            config.test_case = Some(only.to_string());
+        } else {
+            eprintln!(
+                "error: the program declares {} tests; choose one with --testcase (-t). Possible options are:",
+                declarations.len()
+            );
+            for case in &cases {
+                eprintln!("  {}", case.name);
+            }
+            return 1;
+        }
+    }
+    let selected = match party::checker::select_tests(&cases, config.test_case.as_deref()) {
+        Ok(selected) => selected,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    println!("{SEPARATOR}");
+    for case in &selected {
+        println!(".. Checking test case: {}", case.name);
+    }
+    println!(
+        "Starting model checking ...\n  Strategy: {:?}, iterations per test case: {}, max steps: {}",
+        config.strategy, config.iterations, config.max_steps
+    );
+    let start = Instant::now();
+    let result = party::checker::check_with_config(program, &config);
+    println!(
+        "... Model checking completed in {:.2}s ({} runs)",
+        start.elapsed().as_secs_f64(),
+        result.runs
+    );
+    if result.ok {
+        println!("... Found 0 bugs.");
+        println!("{SEPARATOR}");
+        return 0;
+    }
+
+    report_bug(&result);
+    if let Some(schedule) = &result.schedule {
+        let file = schedule_path(path, result.test.as_deref());
+        match schedule.save(&file) {
+            Ok(()) => {
+                eprintln!("Schedule saved to: {}", file.display());
+                eprintln!(
+                    "Replay with: party verify {} --replay {}",
+                    path.display(),
+                    file.display()
+                );
+            }
+            Err(e) => eprintln!("warning: could not save schedule: {e}"),
+        }
+    }
+    println!("{SEPARATOR}");
+    1
+}
+
+fn run_replay(program: &CompiledProgram, config: &CheckConfig, file: &Path) -> i32 {
+    let schedule = match Schedule::load(file) {
+        Ok(schedule) => schedule,
+        Err(e) => {
+            eprintln!("error: cannot load schedule: {e}");
+            return 1;
+        }
+    };
+    if let (Some(wanted), Some(recorded)) = (&config.test_case, &schedule.test)
+        && wanted != recorded
+    {
+        eprintln!(
+            "error: {} was recorded for test case '{recorded}', not '{wanted}'",
+            file.display()
+        );
+        return 1;
+    }
+    println!("{SEPARATOR}");
+    println!("Replaying schedule from {} ...", file.display());
+    let result = party::checker::replay(program, &schedule);
+    if result.replay_diverged {
+        eprintln!(
+            "warning: the run did not follow the schedule (the program probably changed since it was recorded); \
+             the result may not reproduce the original bug"
+        );
+    }
+    if result.ok {
+        println!("... Found 0 bugs.");
+        println!("{SEPARATOR}");
+        return 0;
+    }
+    report_bug(&result);
+    println!("{SEPARATOR}");
+    1
+}
+
+fn report_bug(result: &CheckResult) {
+    eprintln!("... Found a bug.");
+    if let Some(test) = &result.test {
+        eprintln!("Test case: {test}");
+    }
+    if let Some(message) = &result.error {
+        eprintln!("Error: {message}");
+    }
+    if result.trace.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 30;
+    let skipped = result.trace.len().saturating_sub(SHOWN);
+    eprintln!();
+    eprintln!(
+        "=== Counterexample Trace (last {} of {} steps) ===",
+        result.trace.len() - skipped,
+        result.trace.len()
+    );
+    if skipped > 0 {
+        eprintln!("  ... ({skipped} earlier steps omitted)");
+    }
+    for event in &result.trace[skipped..] {
+        eprintln!("  {event}");
+    }
+    eprintln!("=== End Trace ===");
+}
+
+/// `<project dir>/<test>.prun`: the project directory is the given directory,
+/// or the one holding the given .pproj or .p file.
+fn schedule_path(project: &Path, test: Option<&str>) -> PathBuf {
+    let dir = if project.is_dir() {
+        project
+    } else {
+        project.parent().unwrap_or(Path::new("."))
+    };
+    let name: String = test
+        .unwrap_or("party")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{name}.prun"))
+}
+
+fn run_compile(path: &Path) -> Option<CompiledProgram> {
     use party::compiler::project;
 
     if path.is_dir() {
@@ -254,11 +336,14 @@ fn run_compile(path: &Path) -> party::compiler::CompiledProgram {
         Some(project_file) => println!("==== Loading project file: {}", project_file.display()),
         None => println!("==== Loading project: {}", path.display()),
     }
-    let files = project::source_files(path).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        println!("{SEPARATOR}");
-        std::process::exit(1);
-    });
+    let files = match project::source_files(path) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("error: {e}");
+            println!("{SEPARATOR}");
+            return None;
+        }
+    };
     for file in &files {
         println!("....... includes p file: {}", file.display());
     }
@@ -269,114 +354,112 @@ fn run_compile(path: &Path) -> party::compiler::CompiledProgram {
     let start = Instant::now();
     match party::compiler::compile_files(&files) {
         Ok(program) => {
-            let elapsed = start.elapsed();
-            println!("No errors found.  [done in {:.2}s]", elapsed.as_secs_f64());
+            println!(
+                "No errors found.  [done in {:.2}s]",
+                start.elapsed().as_secs_f64()
+            );
             println!("{SEPARATOR}");
-            program
+            Some(program)
         }
         Err(errors) => {
             for e in &errors {
                 eprintln!("error: {e}");
             }
             println!("{SEPARATOR}");
-            std::process::exit(1);
+            None
         }
     }
 }
 
-fn run_format(path: &PathBuf, check: bool) {
-    let files = collect_p_files(path);
-    if files.is_empty() {
-        eprintln!("No .p files found at {}", path.display());
-        std::process::exit(1);
-    }
+fn run_format(path: &Path, check: bool) -> i32 {
+    let files = match party::compiler::project::source_files(path) {
+        Ok(files) if !files.is_empty() => files,
+        Ok(_) => {
+            eprintln!("No .p files found at {}", path.display());
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
 
     let mut unformatted = Vec::new();
     let mut formatted_count = 0;
 
     for file in &files {
-        let source = std::fs::read_to_string(file).unwrap_or_else(|e| {
-            eprintln!("Error reading {}: {e}", file.display());
-            std::process::exit(1);
-        });
-
-        // Parse
+        let source = match std::fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("Error reading {}: {e}", file.display());
+                return 1;
+            }
+        };
         let tokens = match party::compiler::lexer::lex(&source) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("Lex error in {}: {e}", file.display());
-                std::process::exit(1);
+                let (line, col) = party::compiler::errors::offset_to_line_col(&source, e.offset);
+                eprintln!(
+                    "{}:{line}:{col}: lexer error: unexpected token '{}'",
+                    file.display(),
+                    e.text
+                );
+                return 1;
             }
         };
         let mut parser = party::compiler::parser::Parser::new(tokens, source.clone());
         let program = match parser.parse_program() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("Parse error in {}: {e}", file.display());
-                std::process::exit(1);
+                let (line, col) =
+                    party::compiler::errors::offset_to_line_col(&source, e.span.start);
+                eprintln!("{}:{line}:{col}: parse error: {e}", file.display());
+                return 1;
             }
         };
 
-        let formatted = party::compiler::formatter::format_program_with_source(&program, &source);
-
-        if formatted != source {
-            if check {
-                unformatted.push(file.clone());
-            } else {
-                std::fs::write(file, &formatted).unwrap_or_else(|e| {
-                    eprintln!("Error writing {}: {e}", file.display());
-                    std::process::exit(1);
-                });
-                println!("Formatted {}", file.display());
-                formatted_count += 1;
+        let formatted = match party::compiler::formatter::format_program_with_source(
+            &program, &source,
+        ) {
+            Ok(formatted) => formatted,
+            Err(span) => {
+                let (line, col) = party::compiler::errors::offset_to_line_col(&source, span.start);
+                eprintln!(
+                    "{}:{line}:{col}: cannot format PVerifier syntax (proofs, invariants, `pure` functions, contracts)",
+                    file.display()
+                );
+                return 1;
             }
+        };
+        if formatted == source {
+            continue;
+        }
+        if check {
+            unformatted.push(file.clone());
+        } else if let Err(e) = std::fs::write(file, &formatted) {
+            eprintln!("Error writing {}: {e}", file.display());
+            return 1;
+        } else {
+            println!("Formatted {}", file.display());
+            formatted_count += 1;
         }
     }
 
     if check {
         if unformatted.is_empty() {
             println!("All {} files are formatted.", files.len());
-        } else {
-            eprintln!("The following files need formatting:");
-            for f in &unformatted {
-                eprintln!("  {}", f.display());
-            }
-            std::process::exit(1);
+            return 0;
         }
-    } else if formatted_count == 0 {
+        eprintln!("The following files need formatting:");
+        for f in &unformatted {
+            eprintln!("  {}", f.display());
+        }
+        return 1;
+    }
+    if formatted_count == 0 {
         println!("All {} files already formatted.", files.len());
     } else {
         println!("Formatted {} of {} files.", formatted_count, files.len());
     }
-}
-
-fn collect_p_files(path: &PathBuf) -> Vec<PathBuf> {
-    if path.is_file() && path.extension().is_some_and(|e| e == "p") {
-        return vec![path.clone()];
-    }
-    if path.is_dir() {
-        let mut files = Vec::new();
-        for entry in std::fs::read_dir(path).unwrap().flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().is_some_and(|e| e == "p") {
-                files.push(p);
-            }
-        }
-        files.sort();
-        return files;
-    }
-    Vec::new()
-}
-
-/// Extract test case names from the compiled program's test declarations.
-fn discover_test_cases(program: &party::compiler::CompiledProgram) -> Vec<String> {
-    let mut names = Vec::new();
-    for prog in &program.programs {
-        for decl in &prog.decls {
-            if let party::compiler::ast::TopDecl::TestDecl(t) = decl {
-                names.push(t.name.clone());
-            }
-        }
-    }
-    names
+    0
 }

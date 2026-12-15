@@ -1,37 +1,83 @@
+use party::checker::trace::{Choice, Schedule};
+
 fn compile_programs(source: &str) -> party::compiler::CompiledProgram {
     let tokens = party::compiler::lexer::lex(source).expect("lex");
     let mut parser = party::compiler::parser::Parser::new(tokens, source.to_string());
     let program = parser.parse_program().expect("parse");
-    party::compiler::CompiledProgram {
-        programs: vec![program],
+    party::compiler::CompiledProgram::from_programs(vec![program])
+}
+
+fn sample_schedule() -> Schedule {
+    Schedule {
+        test: Some("tcMain".to_string()),
+        max_steps: Some(500),
+        preemptive: true,
+        fair: true,
+        choices: vec![
+            Choice::Machine(0),
+            Choice::Bool(true),
+            Choice::Machine(2),
+            Choice::Int(7),
+            Choice::Bool(false),
+        ],
     }
 }
 
 #[test]
 fn schedule_roundtrip_serialization() {
-    // A schedule can be serialized to string and deserialized back
-    let schedule = party::checker::trace::Schedule {
-        scheduling_choices: vec![0, 1, 0, 2],
-        nondet_choices: vec![true, false, true],
-    };
-    let serialized = schedule.to_string();
-    let deserialized = party::checker::trace::Schedule::parse(&serialized).unwrap();
-    assert_eq!(schedule.scheduling_choices, deserialized.scheduling_choices);
-    assert_eq!(schedule.nondet_choices, deserialized.nondet_choices);
+    let schedule = sample_schedule();
+    let parsed = Schedule::parse(&schedule.to_string()).unwrap();
+    assert_eq!(schedule, parsed);
 }
 
 #[test]
 fn schedule_save_and_load_file() {
-    let schedule = party::checker::trace::Schedule {
-        scheduling_choices: vec![1, 0, 2],
-        nondet_choices: vec![false, true],
-    };
-    let path = std::env::temp_dir().join("test_schedule.txt");
+    let schedule = sample_schedule();
+    let dir = std::env::temp_dir().join(format!("party-replay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("schedule.prun");
     schedule.save(&path).unwrap();
-    let loaded = party::checker::trace::Schedule::load(&path).unwrap();
-    assert_eq!(schedule.scheduling_choices, loaded.scheduling_choices);
-    assert_eq!(schedule.nondet_choices, loaded.nondet_choices);
-    std::fs::remove_file(&path).ok();
+    let loaded = Schedule::load(&path).unwrap();
+    assert_eq!(schedule, loaded);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn replay_reproduces_choose_and_nested_choices() {
+    // The bug needs a particular `choose` value and a particular `$`; both
+    // must come back from the schedule.
+    let program = compile_programs(
+        r#"
+        machine Main {
+            start state S {
+                entry {
+                    var n: int;
+                    n = choose(5);
+                    if (n == 3 && $) {
+                        assert false, "found it";
+                    }
+                }
+            }
+        }
+    "#,
+    );
+
+    let mut found = None;
+    for _ in 0..1000 {
+        let mut rt = party::checker::runtime::Runtime::new(&program.programs);
+        if rt.run().is_err() {
+            found = Some(rt.get_schedule());
+            break;
+        }
+    }
+    let schedule = found.expect("random runs should find the bug");
+    for _ in 0..10 {
+        let mut rt = party::checker::runtime::Runtime::new(&program.programs);
+        rt.set_schedule(schedule.clone());
+        let err = rt.run().expect_err("replay must reproduce the bug");
+        assert!(err.message.contains("found it"));
+        assert!(!rt.replay_diverged());
+    }
 }
 
 #[test]

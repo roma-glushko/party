@@ -43,11 +43,12 @@ impl fmt::Display for TraceEvent {
             TraceKind::DequeueEvent => "dequeue",
             TraceKind::ReceiveEvent => "receive",
             TraceKind::GotoState => "goto",
-            TraceKind::AssertionFailed => "ERROR assert",
-            TraceKind::UnhandledEvent => "ERROR unhandled",
             TraceKind::Halted => "halt",
-            TraceKind::LivenessViolation => "ERROR liveness",
-            TraceKind::Error => "ERROR",
+            // Error messages say what kind of error they are.
+            TraceKind::AssertionFailed
+            | TraceKind::UnhandledEvent
+            | TraceKind::LivenessViolation
+            | TraceKind::Error => "ERROR",
         };
         write!(
             f,
@@ -111,142 +112,85 @@ impl Tracer {
     pub fn to_strings(&self) -> Vec<String> {
         self.events.iter().map(|e| e.to_string()).collect()
     }
-
-    /// Print the trace to stderr (for counterexample reporting).
-    pub fn print_trace(&self) {
-        eprintln!("=== Execution Trace ({} steps) ===", self.events.len());
-        for event in &self.events {
-            eprintln!("  {event}");
-        }
-        eprintln!("=== End Trace ===");
-    }
-
-    /// Print only the last N events (for concise error reporting).
-    pub fn print_tail(&self, n: usize) {
-        let start = if self.events.len() > n {
-            self.events.len() - n
-        } else {
-            0
-        };
-        eprintln!(
-            "=== Execution Trace (last {} of {} steps) ===",
-            self.events.len() - start,
-            self.events.len()
-        );
-        if start > 0 {
-            eprintln!("  ... ({start} earlier events omitted)");
-        }
-        for event in &self.events[start..] {
-            eprintln!("  {event}");
-        }
-        eprintln!("=== End Trace ===");
-    }
-
-    pub fn len(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.events.clear();
-        self.seq = 0;
-    }
 }
 
-/// A recorded schedule that can be saved and replayed.
-/// Captures all scheduling and nondeterministic decisions.
-#[derive(Debug, Clone)]
+/// One nondeterministic decision of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// The machine that runs next.
+    Machine(usize),
+    /// A `$` or `$$` value.
+    Bool(bool),
+    /// A `choose` index.
+    Int(usize),
+}
+
+/// The choices of one run plus the settings needed to repeat it, saved as a
+/// `.prun` file when a bug is found.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schedule {
-    /// Which machine index was chosen at each scheduling point.
-    pub scheduling_choices: Vec<usize>,
-    /// Nondeterministic boolean choices ($ and $$).
-    pub nondet_choices: Vec<bool>,
+    /// The test case the run checked.
+    pub test: Option<String>,
+    /// Step limit of the run.
+    pub max_steps: Option<usize>,
+    /// Whether other machines could run inside handlers, at sends and `new`.
+    pub preemptive: bool,
+    /// Whether hot monitors were checked for liveness during the run.
+    pub fair: bool,
+    pub choices: Vec<Choice>,
 }
 
-impl Default for Schedule {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Serializes to the human-readable .prun format, which `Schedule::parse` reads back.
-impl fmt::Display for Schedule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scheduling = self
-            .scheduling_choices
-            .iter()
-            .map(|c| c.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let nondet = self
-            .nondet_choices
-            .iter()
-            .map(|c| if *c { "T" } else { "F" })
-            .collect::<Vec<_>>()
-            .join(",");
-        writeln!(f, "# PLang schedule replay file (.prun)")?;
-        writeln!(f, "# Scheduling choices (machine index per step)")?;
-        writeln!(f, "scheduling: {scheduling}")?;
-        writeln!(f, "# Nondeterministic boolean choices")?;
-        writeln!(f, "nondet: {nondet}")
-    }
-}
+const SCHEDULE_HEADER: &str =
+    "# Party schedule (.prun). Replay with: party verify <project> --replay <file>";
 
 impl Schedule {
     pub fn new() -> Self {
-        Self {
-            scheduling_choices: Vec::new(),
-            nondet_choices: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Parse from string.
+    /// Parse the text form written by `Display`.
     pub fn parse(input: &str) -> Result<Self, String> {
-        let mut scheduling = Vec::new();
-        let mut nondet = Vec::new();
-
+        let mut schedule = Schedule::new();
+        let mut in_choices = false;
         for line in input.lines() {
             let line = line.trim();
-            if line.starts_with('#') || line.is_empty() {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-
-            if let Some(rest) = line.strip_prefix("scheduling:") {
-                let rest = rest.trim();
-                if !rest.is_empty() {
-                    for part in rest.split(',') {
-                        let part = part.trim();
-                        if !part.is_empty() {
-                            scheduling.push(
-                                part.parse::<usize>()
-                                    .map_err(|e| format!("bad scheduling choice: {e}"))?,
-                            );
-                        }
+            if in_choices {
+                for token in line.split_whitespace() {
+                    schedule.choices.push(parse_choice(token)?);
+                }
+                continue;
+            }
+            let (key, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("unexpected line in schedule: '{line}'"))?;
+            let value = value.trim();
+            match key.trim() {
+                "test" => schedule.test = Some(value.to_string()),
+                "max-steps" => {
+                    schedule.max_steps = Some(
+                        value
+                            .parse()
+                            .map_err(|e| format!("bad max-steps '{value}': {e}"))?,
+                    )
+                }
+                "preemptive" => schedule.preemptive = parse_bool(value)?,
+                "fair" => schedule.fair = parse_bool(value)?,
+                "choices" => {
+                    in_choices = true;
+                    for token in value.split_whitespace() {
+                        schedule.choices.push(parse_choice(token)?);
                     }
                 }
-            } else if let Some(rest) = line.strip_prefix("nondet:") {
-                let rest = rest.trim();
-                if !rest.is_empty() {
-                    for part in rest.split(',') {
-                        let part = part.trim();
-                        match part {
-                            "T" | "true" | "1" => nondet.push(true),
-                            "F" | "false" | "0" => nondet.push(false),
-                            "" => {}
-                            _ => return Err(format!("bad nondet choice: {part}")),
-                        }
-                    }
-                }
+                other => return Err(format!("unknown schedule field '{other}'")),
             }
         }
-
-        Ok(Schedule {
-            scheduling_choices: scheduling,
-            nondet_choices: nondet,
-        })
+        if !in_choices {
+            return Err("not a Party schedule: no 'choices:' section".to_string());
+        }
+        Ok(schedule)
     }
 
     /// Save to a .prun file.
@@ -259,6 +203,61 @@ impl Schedule {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        Self::parse(&content)
+        Self::parse(&content).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+impl fmt::Display for Schedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{SCHEDULE_HEADER}")?;
+        if let Some(test) = &self.test {
+            writeln!(f, "test: {test}")?;
+        }
+        if let Some(max_steps) = self.max_steps {
+            writeln!(f, "max-steps: {max_steps}")?;
+        }
+        writeln!(f, "preemptive: {}", self.preemptive)?;
+        writeln!(f, "fair: {}", self.fair)?;
+        writeln!(
+            f,
+            "# m<id>: machine to run, t/f: boolean, i<n>: choose index"
+        )?;
+        writeln!(f, "choices:")?;
+        for line in self.choices.chunks(32) {
+            let tokens: Vec<String> = line
+                .iter()
+                .map(|c| match c {
+                    Choice::Machine(id) => format!("m{id}"),
+                    Choice::Bool(true) => "t".to_string(),
+                    Choice::Bool(false) => "f".to_string(),
+                    Choice::Int(i) => format!("i{i}"),
+                })
+                .collect();
+            writeln!(f, "{}", tokens.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    value
+        .parse()
+        .map_err(|_| format!("expected true or false, got '{value}'"))
+}
+
+fn parse_choice(token: &str) -> Result<Choice, String> {
+    let bad = || format!("bad choice '{token}'");
+    match token {
+        "t" => Ok(Choice::Bool(true)),
+        "f" => Ok(Choice::Bool(false)),
+        _ => {
+            if let Some(id) = token.strip_prefix('m') {
+                id.parse().map(Choice::Machine).map_err(|_| bad())
+            } else if let Some(i) = token.strip_prefix('i') {
+                i.parse().map(Choice::Int).map_err(|_| bad())
+            } else {
+                Err(bad())
+            }
+        }
     }
 }

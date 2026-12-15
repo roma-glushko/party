@@ -1,0 +1,3 @@
+kind: Added
+body: '`party verify` checks each instance of a parametric test on its own, with the parameter values that instance assigns, and names instances as upstream P does, such as `Test___g1_1__g2_neg3`. `-t` takes an instance name, or the test''s name to check all its instances. Before, only test declarations were listed and checked.'
+time: 2026-12-15T10:11:17.580432+01:00

@@ -1,10 +1,96 @@
 use std::path::Path;
 
+use party::compiler::ast::{Program, StateBodyItem, Stmt, TopDecl};
+use party::compiler::formatter::format_expr;
+
 fn format_source(source: &str) -> String {
     let tokens = party::compiler::lexer::lex(source).expect("lex failed");
     let mut parser = party::compiler::parser::Parser::new(tokens, source.to_string());
     let program = parser.parse_program().expect("parse failed");
-    party::compiler::formatter::format_program_with_source(&program, source)
+    party::compiler::formatter::format_program_with_source(&program, source).expect("format failed")
+}
+
+fn try_parse(source: &str) -> Option<Program> {
+    let tokens = party::compiler::lexer::lex(source).ok()?;
+    party::compiler::parser::Parser::new(tokens, source.to_string())
+        .parse_program()
+        .ok()
+}
+
+/// Format `source`, or `None` if it does not parse.
+fn try_format(source: &str) -> Option<String> {
+    let program = try_parse(source)?;
+    party::compiler::formatter::format_program_with_source(&program, source).ok()
+}
+
+/// The comments of `source` as (byte offset, text), read from the gaps between the lexer's
+/// tokens: the lexer skips nothing but whitespace and comments.
+fn comments_of(source: &str) -> Vec<(usize, String)> {
+    let tokens = party::compiler::lexer::lex(source).expect("lex failed");
+    let mut gaps = Vec::new();
+    let mut pos = 0;
+    for tok in &tokens {
+        gaps.push((pos, tok.span.start));
+        pos = tok.span.end;
+    }
+    gaps.push((pos, source.len()));
+
+    let mut comments = Vec::new();
+    for (from, to) in gaps {
+        let gap = &source[from..to];
+        let mut i = 0;
+        while let Some(k) = gap[i..].find('/') {
+            let start = i + k;
+            let rest = &gap[start..];
+            let len = if rest.starts_with("//") {
+                rest.find(['\r', '\n']).unwrap_or(rest.len())
+            } else {
+                rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
+            };
+            comments.push((from + start, rest[..len].to_string()));
+            i = start + len;
+        }
+    }
+    comments
+}
+
+/// The trimmed comment texts of `source`, sorted: the multiset of its comments.
+fn comment_texts(source: &str) -> Vec<String> {
+    let mut texts: Vec<String> = comments_of(source)
+        .into_iter()
+        .map(|(_, t)| t.trim().to_string())
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// Every `//` comment in `source` is followed by a newline.
+fn line_comments_end_lines(source: &str) -> bool {
+    comments_of(source)
+        .iter()
+        .filter(|(_, text)| text.starts_with("//"))
+        .all(|(start, text)| source[start + text.len()..].starts_with('\n'))
+}
+
+/// Format `source` and check the round-trip properties: the output re-parses, formatting it
+/// again changes nothing, and the comments are the same.
+fn format_checked(source: &str) -> String {
+    let output = format_source(source);
+    assert_eq!(
+        format_source(&output),
+        output,
+        "formatting is not idempotent:\n{output}"
+    );
+    assert_eq!(
+        comment_texts(&output),
+        comment_texts(source),
+        "comments changed:\n{output}"
+    );
+    assert!(
+        line_comments_end_lines(&output),
+        "`//` comment not followed by a newline:\n{output}"
+    );
+    output
 }
 
 // ---- Style convention tests ----
@@ -500,6 +586,45 @@ fn format_module_test() {
 }
 
 #[test]
+fn format_parametric_test_keeps_params_assume_and_coverage() {
+    let output = format_checked(
+        "param n: int; param fast: bool; machine Main { start state S {} }\n\
+         test param (n in [1,-2], fast in [true,false]) assume (n > 0 || fast) (2 wise) T [main=Main]: {Main};",
+    );
+    assert!(
+        output.contains(
+            "test param (n in [1, -2], fast in [true, false]) assume (n > 0 || fast) (2 wise) T [main = Main]: { Main };"
+        ),
+        "{output}"
+    );
+}
+
+#[test]
+fn format_pairwise_test_keeps_its_coverage() {
+    let output = format_checked(
+        "param a: int; param b: int; machine Main { start state S {} }\n\
+         test param (a in [1, 2], b in [3, 4]) pairwise T [main = Main]: { Main };",
+    );
+    assert!(
+        output
+            .contains("test param (a in [1, 2], b in [3, 4]) pairwise T [main = Main]: { Main };"),
+        "{output}"
+    );
+}
+
+#[test]
+fn format_refinement_test_keeps_refines() {
+    let output = format_checked(
+        "machine Main { start state S {} } module Abstract = { Main };\n\
+         test T [main = Main]: { Main } refines Abstract;",
+    );
+    assert!(
+        output.contains("test T [main = Main]: { Main } refines Abstract;"),
+        "{output}"
+    );
+}
+
+#[test]
 fn format_module_compose() {
     let output = format_source(
         "event E; machine M { start state S {} } module Mod1 = { M }; implementation Impl [main = M]: (compose Mod1, Mod1);",
@@ -580,8 +705,11 @@ fn format_all_parseable_testdata() {
                 Err(_) => continue,
             };
             count += 1;
-            let formatted =
-                party::compiler::formatter::format_program_with_source(&program, &source);
+            let Ok(formatted) =
+                party::compiler::formatter::format_program_with_source(&program, &source)
+            else {
+                continue;
+            };
 
             // Critical: formatted output must be re-parseable
             let tokens2 = match party::compiler::lexer::lex(&formatted) {
@@ -621,4 +749,393 @@ fn walkdir(dir: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+// ---- Comments ----
+
+#[test]
+fn format_roundtrip_on_all_testdata() {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let (mut checked, mut skipped) = (0, 0);
+    let mut failures = Vec::new();
+
+    for path in walkdir(&testdata) {
+        if path.extension().is_none_or(|e| e != "p") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let Some(output) = try_format(&source) else {
+            skipped += 1;
+            continue;
+        };
+        checked += 1;
+
+        let mut problems = Vec::new();
+        match try_format(&output) {
+            None => problems.push("output does not re-parse"),
+            Some(again) => {
+                if again != output {
+                    problems.push("not idempotent");
+                }
+                if comment_texts(&output) != comment_texts(&source) {
+                    problems.push("comments changed");
+                }
+                if !line_comments_end_lines(&output) {
+                    problems.push("`//` comment not followed by a newline");
+                }
+            }
+        }
+        if !problems.is_empty() {
+            let name = path.strip_prefix(&testdata).unwrap().display();
+            failures.push(format!("{name}: {}", problems.join(", ")));
+        }
+    }
+
+    println!("{checked} files checked, {skipped} skipped (do not parse)");
+    assert!(
+        checked > 300,
+        "expected 300+ parseable files, got {checked}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} files failed the round trip:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn comment_after_statement_stays_on_its_line() {
+    // `//x == 2` ends a line inside a handler. It used to be printed after the top-level
+    // `event Ping: int;` with no line break, commenting out `event Success;`.
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/Feature1SMLevelDecls/Correct/BugRepro1/FunctionParMutated.p");
+    let output = format_checked(&std::fs::read_to_string(file).unwrap());
+    assert!(
+        output.contains("event Ping: int;\nevent Success;\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("\n      y = Func2(x);  //x == 2\n    }\n"),
+        "{output}"
+    );
+    assert!(output.contains("\n      i = i + 1;  //i: 2\n"), "{output}");
+    assert!(
+        output.contains("\n  //i: value passed; j: identifies caller"),
+        "{output}"
+    );
+    let program = try_parse(&output).unwrap();
+    assert!(
+        program
+            .decls
+            .iter()
+            .any(|d| matches!(d, TopDecl::EventDecl(e) if e.name == "Success")),
+        "`event Success` must still be declared:\n{output}"
+    );
+}
+
+#[test]
+fn comment_after_top_level_declaration_stays_on_its_line() {
+    let input = "\
+event eRequest: int;   // client -> server
+event eResponse: int;  // server -> client
+machine Main { start state S { entry { send this, eRequest, 1; } } } // the only machine
+";
+    let expected = "\
+event eRequest: int;  // client -> server
+event eResponse: int;  // server -> client
+
+machine Main {
+  start state S {
+    entry {
+      send this, eRequest, 1;
+    }
+  }
+}  // the only machine
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn comment_before_closing_brace_stays_in_its_block() {
+    let input = "\
+event E;
+machine M {
+  var x: int;
+  start state S {
+    entry {
+      x = 1;
+      // last in entry
+    }
+    on E do {
+      // only comment
+    }
+    // last in state
+  }
+  fun F() {
+    x = 2; // trailing
+    // last in fun
+  }
+  // last in machine
+}
+// end of file
+";
+    let expected = "\
+event E;
+
+machine M {
+  var x: int;
+
+  start state S {
+    entry {
+      x = 1;
+      // last in entry
+    }
+
+    on E do {
+      // only comment
+    }
+    // last in state
+  }
+
+  fun F() {
+    x = 2;  // trailing
+    // last in fun
+  }
+  // last in machine
+}
+// end of file
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn comment_inside_multi_line_statement_moves_before_it() {
+    let input = "\
+machine M {
+  var x: int;
+  start state S {
+    entry {
+      x = Add(1, // first
+              2); // after
+      if (x > 0 && // positive
+          x < 10) { // small
+        x = 0;
+      }
+    }
+  }
+  fun Add(a: int, b: int): int { return a + b; }
+}
+";
+    let expected = "\
+machine M {
+  var x: int;
+
+  start state S {
+    entry {
+      // first
+      x = Add(1, 2);  // after
+      // positive
+      if (x > 0 && x < 10) {  // small
+        x = 0;
+      }
+    }
+  }
+
+  fun Add(a: int, b: int): int {
+    return a + b;
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn comment_before_brace_or_else_stays_on_the_line() {
+    let input = "\
+machine M {
+  var x: int;
+  start state S {
+    entry { // set x
+      if (x == 0) {
+        x = 1;
+      } // not zero
+      else {
+        x = 2;
+      }
+    }
+  }
+  fun F(): int  // returns one
+  {
+    return 1;
+  }
+}
+";
+    let expected = "\
+machine M {
+  var x: int;
+
+  start state S {
+    entry {  // set x
+      if (x == 0) {
+        x = 1;
+      } else {  // not zero
+        x = 2;
+      }
+    }
+  }
+
+  fun F(): int {  // returns one
+    return 1;
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn comments_stay_with_regrouped_machine_members() {
+    // Members are printed as variables, states, functions; each keeps its own comments.
+    let input = "\
+event E;
+
+machine Main {
+  var a: int;
+
+  // Helper that bumps a
+  fun bump() {
+    // increment the counter
+    a = a + 1;
+  }
+
+  // The start state
+  start state Init {
+    entry {
+      bump();
+    }
+  }
+
+  // late var comment
+  var b: int;
+}
+";
+    let expected = "\
+event E;
+
+machine Main {
+  var a: int;
+  // late var comment
+  var b: int;
+
+  // The start state
+  start state Init {
+    entry {
+      bump();
+    }
+  }
+
+  // Helper that bumps a
+  fun bump() {
+    // increment the counter
+    a = a + 1;
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn comments_with_cr_and_crlf_line_endings() {
+    // A `//` comment ends at `\r` as well as `\n`, as in the lexer. With CR-only line endings,
+    // the header comment used to run to the end of the file and the program was printed twice.
+    let lf = "\
+// header comment
+event A;
+
+machine Main {
+  start state S {
+    entry {
+      raise A; // go
+    }
+
+    on A do { }
+  }
+}
+";
+    let expected = "\
+// header comment
+event A;
+
+machine Main {
+  start state S {
+    entry {
+      raise A;  // go
+    }
+
+    on A do { }
+  }
+}
+";
+    assert_eq!(format_checked(lf), expected);
+    assert_eq!(format_checked(&lf.replace('\n', "\r")), expected);
+    assert_eq!(format_checked(&lf.replace('\n', "\r\n")), expected);
+}
+
+#[test]
+fn comment_markers_in_strings_and_non_ascii_text() {
+    // `/* y` is inside a string literal, not a comment; `é` used to make the scanner panic on a
+    // char boundary.
+    let input = "machine Main {\n  start state S {\n    entry {\n      print // c\r\"x\n/* y\";\n    }\n  }\n}\n// fin é";
+    let expected = "machine Main {\n  start state S {\n    entry {\n      // c\n      print \"x\n/* y\";\n    }\n  }\n}\n// fin é\n";
+    assert_eq!(format_checked(input), expected);
+
+    // A source the lexer rejects is scanned on its own; an unclosed block comment runs to the
+    // end of the text.
+    let program = try_parse("event A;").unwrap();
+    let output =
+        party::compiler::formatter::format_program_with_source(&program, "event A; /* é").unwrap();
+    assert_eq!(output, "event A;  /* é\n");
+}
+
+#[test]
+fn format_expr_prints_one_expression() {
+    let source = "machine M { var s: seq[int]; var t: (a: int, b: bool); \
+        start state S { entry { assert (sizeof(s)  >  0 && t.a==1) || !t.b, \"t is wrong\"; } } }";
+    let program = try_parse(source).unwrap();
+    let TopDecl::MachineDecl(machine) = &program.decls[0] else {
+        panic!("expected a machine")
+    };
+    let StateBodyItem::Entry(entry) = &machine.body.states[0].items[0] else {
+        panic!("expected an entry handler")
+    };
+    let body = &entry.anon_handler.as_ref().unwrap().body;
+    let Stmt::Assert { expr, message, .. } = &body.stmts[0] else {
+        panic!("expected an assert")
+    };
+    assert_eq!(format_expr(expr), "(sizeof(s) > 0 && t.a == 1) || !t.b");
+    assert_eq!(format_expr(message.as_ref().unwrap()), "\"t is wrong\"");
+}
+
+#[test]
+fn format_keeps_the_interface_a_foreign_function_creates() {
+    let output = format_checked("fun CreateNode(id: int): machine creates Node;\n");
+    assert_eq!(output, "fun CreateNode(id: int): machine creates Node;\n");
+}
+
+#[test]
+fn format_refuses_pverifier_syntax_it_cannot_print() {
+    for source in [
+        "pure inc(x: int): int = x + 1;",
+        "invariant always: true;",
+        "fun Ext(n: int): int return (r: int) requires n > 0 ensures r > n;",
+        "machine Main { start state S { entry { var xs: seq[int]; var x: int; \
+         foreach (x in xs) invariant x >= 0; { } } } }",
+    ] {
+        let program = try_parse(source).unwrap();
+        let result = party::compiler::formatter::format_program_with_source(&program, source);
+        assert!(
+            result.is_err(),
+            "formatting {source:?} would lose its PVerifier syntax: {result:?}"
+        );
+    }
 }
