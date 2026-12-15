@@ -115,6 +115,12 @@ struct TypeChecker<'a> {
     /// Names of machines, spec machines and interfaces, declared before any type
     /// is resolved so that a type can name one declared after it.
     permission_names: HashSet<String>,
+    /// Names of event sets and events, which P accepts as types, declared
+    /// alongside `permission_names`.
+    event_type_names: HashSet<String>,
+    /// Type names already reported as undeclared, with where they are written:
+    /// a type can be resolved more than once, but is reported once.
+    unknown_type_names: HashSet<(String, Span)>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -134,6 +140,8 @@ impl<'a> TypeChecker<'a> {
             global_funs_ast: IndexMap::new(),
             machine_funs_ast: IndexMap::new(),
             permission_names: HashSet::new(),
+            event_type_names: HashSet::new(),
+            unknown_type_names: HashSet::new(),
         };
 
         // Built-in events
@@ -229,7 +237,7 @@ impl<'a> TypeChecker<'a> {
                     self.err(format!("duplicate event declaration '{}'", e.name), e.span);
                     return;
                 }
-                let payload = e.payload.as_ref().map(|t| self.resolve_type(t));
+                let payload = e.payload.as_ref().map(|t| self.resolve_type_at(t, e.span));
                 self.events.insert(e.name.clone(), EventInfo { payload });
             }
             TopDecl::EnumTypeDef(_) | TopDecl::TypeDef(_) => {
@@ -239,7 +247,7 @@ impl<'a> TypeChecker<'a> {
                 self.event_sets.insert(es.name.clone(), es.events.clone());
             }
             TopDecl::InterfaceDecl(i) => {
-                let payload = i.payload.as_ref().map(|t| self.resolve_type(t));
+                let payload = i.payload.as_ref().map(|t| self.resolve_type_at(t, i.span));
                 self.interfaces.insert(i.name.clone(), payload);
             }
             TopDecl::MachineDecl(m) | TopDecl::SpecMachineDecl(m) => {
@@ -271,7 +279,7 @@ impl<'a> TypeChecker<'a> {
             }
             TopDecl::GlobalParamDecl(gp) => {
                 // Register global parameters as known variables
-                let ty = self.resolve_type(&gp.ty);
+                let ty = self.resolve_type_at(&gp.ty, gp.span);
                 for name in &gp.names {
                     self.global_params.insert(name.clone(), ty.clone());
                 }
@@ -317,6 +325,12 @@ impl<'a> TypeChecker<'a> {
             TopDecl::InterfaceDecl(i) => {
                 self.permission_names.insert(i.name.clone());
             }
+            TopDecl::EventSetDecl(es) => {
+                self.event_type_names.insert(es.name.clone());
+            }
+            TopDecl::EventDecl(e) => {
+                self.event_type_names.insert(e.name.clone());
+            }
             _ => {}
         }
     }
@@ -328,6 +342,12 @@ impl<'a> TypeChecker<'a> {
         let mut in_progress = Vec::new();
         for name in decls.keys() {
             self.resolve_typedef(name, decls, &mut in_progress);
+        }
+        // Only now is every typedef known, those in a cycle included.
+        for td in decls.values() {
+            if let Some(ty) = &td.ty {
+                self.report_unknown_type_names(ty, td.span);
+            }
         }
     }
 
@@ -405,7 +425,7 @@ impl<'a> TypeChecker<'a> {
 
         // Register fields
         for var in &m.body.vars {
-            let ty = self.resolve_type(&var.ty);
+            let ty = self.resolve_type_at(&var.ty, var.span);
             for name in &var.names {
                 info.fields.push((name.clone(), ty.clone()));
             }
@@ -581,7 +601,7 @@ impl<'a> TypeChecker<'a> {
         let params: Vec<(String, PResolvedType)> = f
             .params
             .iter()
-            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+            .map(|p| (p.name.clone(), self.resolve_type_at(&p.ty, p.span)))
             .collect();
 
         // Check duplicate param names
@@ -595,7 +615,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        let ret_type = f.ret_type.as_ref().map(|t| self.resolve_type(t));
+        let ret_type = f.ret_type.as_ref().map(|t| self.resolve_type_at(t, f.span));
 
         // Check for duplicate function definitions (within the same scope)
         let key = if let Some(m) = machine {
@@ -681,9 +701,42 @@ impl<'a> TypeChecker<'a> {
                 } else if self.permission_names.contains(name) {
                     PResolvedType::Permission(name.clone())
                 } else {
-                    // Unknown type — could be forward reference, treat as named
+                    // An event set or event, or an undeclared name (resolve_type_at reports
+                    // those). Both resolve as foreign types, which are nominal: a value fits
+                    // a variable of its own event set only, where P also lets it fit a
+                    // variable whose event set is a subset of its own.
                     PResolvedType::Foreign(name.clone())
                 }
+            }
+        }
+    }
+
+    /// Resolves a type written at `span`, reporting the names in it that no
+    /// declaration has (see `report_unknown_type_names`).
+    fn resolve_type_at(&mut self, ty: &PType, span: Span) -> PResolvedType {
+        self.report_unknown_type_names(ty, span);
+        self.resolve_type(ty)
+    }
+
+    /// Reports each name in `ty` that names nothing P accepts as a type: an
+    /// enum, typedef, event set, machine, interface or event. Every name is
+    /// declared before any type is resolved, so whatever is missing here is
+    /// missing from the program.
+    fn report_unknown_type_names(&mut self, ty: &PType, span: Span) {
+        let mut names = Vec::new();
+        named_types(ty, &mut names);
+        for name in names {
+            let declared = self.typedefs.contains_key(&name)
+                || self.enums.contains_key(&name)
+                || self.permission_names.contains(&name)
+                || self.event_type_names.contains(&name);
+            if !declared && self.unknown_type_names.insert((name.clone(), span)) {
+                self.err(
+                    format!(
+                        "could not find enum, typedef, event set, machine, or interface '{name}'"
+                    ),
+                    span,
+                );
             }
         }
     }
@@ -830,7 +883,7 @@ impl<'a> TypeChecker<'a> {
                     };
                     let mut locals = HashMap::new();
                     for p in &f.params {
-                        locals.insert(p.name.clone(), self.resolve_type(&p.ty));
+                        locals.insert(p.name.clone(), self.resolve_type_at(&p.ty, p.span));
                     }
                     self.check_function_body(body, &ctx, &mut locals);
 
@@ -865,7 +918,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 let mut locals = HashMap::new();
                 for p in &f.params {
-                    locals.insert(p.name.clone(), self.resolve_type(&p.ty));
+                    locals.insert(p.name.clone(), self.resolve_type_at(&p.ty, p.span));
                 }
                 self.check_function_body(body, &ctx, &mut locals);
 
@@ -915,7 +968,7 @@ impl<'a> TypeChecker<'a> {
                             };
                             let mut locals = HashMap::new();
                             if let Some(p) = &handler.param {
-                                locals.insert(p.name.clone(), self.resolve_type(&p.ty));
+                                locals.insert(p.name.clone(), self.resolve_type_at(&p.ty, p.span));
                             }
                             self.check_function_body(&handler.body, &ctx, &mut locals);
                         }
@@ -988,7 +1041,7 @@ impl<'a> TypeChecker<'a> {
                             let params = handler
                                 .param
                                 .iter()
-                                .map(|p| self.resolve_type(&p.ty))
+                                .map(|p| self.resolve_type_at(&p.ty, p.span))
                                 .collect();
                             self.check_handler_payloads(
                                 &on.events,
@@ -1010,7 +1063,7 @@ impl<'a> TypeChecker<'a> {
                             };
                             let mut locals = HashMap::new();
                             if let Some(p) = &handler.param {
-                                locals.insert(p.name.clone(), self.resolve_type(&p.ty));
+                                locals.insert(p.name.clone(), self.resolve_type_at(&p.ty, p.span));
                             }
                             self.check_function_body(&handler.body, &ctx, &mut locals);
                         }
@@ -1051,7 +1104,7 @@ impl<'a> TypeChecker<'a> {
                             let params = handler
                                 .param
                                 .iter()
-                                .map(|p| self.resolve_type(&p.ty))
+                                .map(|p| self.resolve_type_at(&p.ty, p.span))
                                 .collect();
                             self.check_handler_payloads(
                                 &on.events,
@@ -1073,7 +1126,7 @@ impl<'a> TypeChecker<'a> {
                             };
                             let mut locals = HashMap::new();
                             if let Some(p) = &handler.param {
-                                locals.insert(p.name.clone(), self.resolve_type(&p.ty));
+                                locals.insert(p.name.clone(), self.resolve_type_at(&p.ty, p.span));
                             }
                             self.check_function_body(&handler.body, &ctx, &mut locals);
                         }
@@ -1094,7 +1147,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         // Register local variables
         for var in &body.var_decls {
-            let ty = self.resolve_type(&var.ty);
+            let ty = self.resolve_type_at(&var.ty, var.span);
             for name in &var.names {
                 locals.insert(name.clone(), ty.clone());
             }
@@ -1593,7 +1646,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     if let Some(param) = &case.handler.param {
                         let mut case_locals = locals.clone();
-                        case_locals.insert(param.name.clone(), self.resolve_type(&param.ty));
+                        case_locals.insert(
+                            param.name.clone(),
+                            self.resolve_type_at(&param.ty, param.span),
+                        );
                         self.check_function_body(&case.handler.body, ctx, &mut case_locals);
                     } else {
                         let mut case_locals = locals.clone();
@@ -1927,7 +1983,7 @@ impl<'a> TypeChecker<'a> {
                 self.infer_expr_type(base, ctx, locals);
                 PResolvedType::Int
             }
-            Expr::Default(ty, _) => self.resolve_type(ty),
+            Expr::Default(ty, span) => self.resolve_type_at(ty, *span),
 
             Expr::New(interface, args, span) => {
                 if ctx.is_spec {
@@ -2040,7 +2096,7 @@ impl<'a> TypeChecker<'a> {
 
             Expr::Cast(inner, ty, span) => {
                 let inner_ty = self.infer_expr_type(inner, ctx, locals);
-                let target_ty = self.resolve_type(ty);
+                let target_ty = self.resolve_type_at(ty, *span);
                 // Check for invalid null casts
                 if inner_ty == PResolvedType::Null
                     && matches!(
