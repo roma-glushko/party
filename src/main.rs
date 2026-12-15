@@ -93,9 +93,14 @@ enum Command {
         #[arg(short = 's', long = "max-steps", default_value_t = CheckConfig::default().max_steps)]
         max_steps: usize,
 
-        /// Exploration strategy: 'hybrid' (DFS, then random), 'random' or 'dfs'
+        /// Exploration strategy: 'hybrid' (DFS, then random), 'random', 'dfs'
+        /// or 'pct' (probabilistic concurrency testing)
         #[arg(long = "strategy", default_value = "hybrid")]
         strategy: Strategy,
+
+        /// Priority changes per run of the 'pct' strategy
+        #[arg(long = "priority-changes", default_value_t = CheckConfig::default().priority_changes)]
+        priority_changes: usize,
 
         /// Replay a saved schedule file (.prun) to reproduce a bug
         /// deterministically. Schedule files are saved when a bug is found.
@@ -144,6 +149,7 @@ fn run(cli: Cli) -> i32 {
             iterations,
             max_steps,
             strategy,
+            priority_changes,
             replay,
         } => {
             let Some(program) = run_compile(&path) else {
@@ -154,6 +160,7 @@ fn run(cli: Cli) -> i32 {
                 iterations,
                 max_steps,
                 strategy,
+                priority_changes,
             };
             match replay {
                 Some(schedule) => run_replay(&program, &config, &schedule),

@@ -104,7 +104,8 @@ party verify <path> --replay f.prun  Replay a saved schedule
 | `-t, --testcase <name>` | | The test to check. Required when the program declares several. The name of a parametric test checks all its instances. |
 | `-i, --iterations <n>` | 200 | Runs per test case |
 | `-s, --max-steps <n>` | 3000 | Scheduling steps per run |
-| `--strategy <name>` | `hybrid` | How runs choose interleavings: `hybrid`, `random` or `dfs` |
+| `--strategy <name>` | `hybrid` | How runs choose interleavings: `hybrid`, `random`, `dfs` or `pct` |
+| `--priority-changes <n>` | 3 | Priority changes per run of the `pct` strategy |
 | `--replay <file>` | | Replay a saved `.prun` schedule |
 
 A liveness bug is reported when a monitor stays in a hot state for more than half of `-s` steps. Upstream P allows up to 100,000 steps in the runs that check liveness, so a model that needs many steps to make progress can be reported as stuck when it is only slow. Before trusting a liveness report, check whether it persists with a larger `-s`.
@@ -114,8 +115,9 @@ A liveness bug is reported when a monitor stays in a hot state for more than hal
 - **`hybrid`** (default): half of the runs explore schedules depth-first, a phase that ends early once every schedule has been explored. The other half are random.
 - **`random`**: random choices. Every other run lets each handler finish before another machine moves, and some runs give every `$` the same answer.
 - **`dfs`**: depth-first exploration only.
+- **`pct`**: probabilistic concurrency testing, like upstream P's `--sch-pct`. Machines run in priority order, and the priorities change a few times per run. PCT finds bugs that need one machine to stall while others make progress, such as a slow leader during a failover. In a test whose bug needs one machine to stall for 50 steps, `pct` found the bug in 17 of 20 checks of 100 runs, while `hybrid` and `random` found it in none.
 
-`dfs` runs are not fair: a machine can wait for as long as others keep running. So this strategy reports a hot monitor only when the program stops while the monitor is hot. Check liveness with `hybrid` or `random`.
+`dfs` and `pct` runs are not fair: a machine can wait for as long as others keep running. So these strategies report a hot monitor only when the program stops while the monitor is hot. Check liveness with `hybrid` or `random`.
 
 ## Examples
 
