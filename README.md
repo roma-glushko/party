@@ -109,6 +109,7 @@ on eVoteResponse do (payload: (term: int, granted: bool)) {
 ```
 party lint <path>                    Parse and type-check .p files
 party format <path> [--check]        Auto-format .p files (--check for CI)
+party format <path> --diff           Show the changes format would make
 party verify <path> [options]        Run model checking
 party verify <path> --replay f.prun  Replay a saved schedule
 ```

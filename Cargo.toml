@@ -12,6 +12,7 @@ log = "0.4.29"
 logos = "0.16.1"
 miette = { version = "7.6.0", features = ["fancy"] }
 rand = "0.10.0"
+similar = "3.3.0"
 smol_str = "0.3.6"
 thiserror = "2.0.18"
 

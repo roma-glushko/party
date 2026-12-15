@@ -47,7 +47,8 @@ enum Command {
     /// Auto-format .p source files with consistent style.
     ///
     /// By default, formats files in place. Use --check to verify
-    /// formatting without modifying files (useful in CI).
+    /// formatting without modifying files (useful in CI), or --diff
+    /// to see the changes formatting would make.
     ///
     /// Style: 2-space indent and consistent spacing. Blank lines, and
     /// line breaks inside a declaration or statement, stay where you
@@ -62,6 +63,12 @@ enum Command {
         /// Exit code 0 if all formatted, 1 if changes needed.
         #[arg(long = "check")]
         check: bool,
+
+        /// Print the changes formatting would make, as a unified diff,
+        /// without modifying files.
+        /// Exit code 0 if all formatted, 1 if changes needed.
+        #[arg(long = "diff")]
+        diff: bool,
     },
 
     /// Run formal verification (model checking) on a P program.
@@ -155,7 +162,7 @@ fn main() {
 
 fn run(cli: Cli) -> i32 {
     match cli.command {
-        Command::Format { path, check } => run_format(&path, check),
+        Command::Format { path, check, diff } => run_format(&path, check, diff),
         Command::Lint { path } => match run_compile(&path) {
             Some(_) => 0,
             None => 1,
@@ -464,8 +471,14 @@ fn run_compile(path: &Path) -> Option<CompiledProgram> {
     }
 }
 
-fn run_format(path: &Path, check: bool) -> i32 {
-    let files = match party::compiler::project::source_files(path) {
+/// Formats the files of the program at `path` in place. With `check`, lists
+/// those that need formatting instead, and with `diff`, prints the changes
+/// formatting would make; either leaves the files as they are and fails when
+/// one needs formatting.
+fn run_format(path: &Path, check: bool, diff: bool) -> i32 {
+    use party::compiler::project;
+
+    let files = match project::source_files(path) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("error: {e}");
@@ -473,82 +486,92 @@ fn run_format(path: &Path, check: bool) -> i32 {
         }
     };
 
+    let write = !check && !diff;
     let mut unformatted = Vec::new();
-    let mut formatted_count = 0;
-
     for file in &files {
-        let source = match std::fs::read_to_string(file) {
-            Ok(source) => source,
-            Err(e) => {
-                eprintln!("Error reading {}: {e}", file.display());
-                return 1;
-            }
-        };
-        let tokens = match party::compiler::lexer::lex(&source) {
-            Ok(t) => t,
-            Err(e) => {
-                let (line, col) = party::compiler::errors::offset_to_line_col(&source, e.offset);
-                eprintln!(
-                    "{}:{line}:{col}: lexer error: unexpected token '{}'",
-                    file.display(),
-                    e.text
-                );
-                return 1;
-            }
-        };
-        let mut parser = party::compiler::parser::Parser::new(tokens, source.clone());
-        let program = match parser.parse_program() {
-            Ok(p) => p,
-            Err(e) => {
-                let (line, col) =
-                    party::compiler::errors::offset_to_line_col(&source, e.span.start);
-                eprintln!("{}:{line}:{col}: parse error: {e}", file.display());
-                return 1;
-            }
-        };
-
-        let formatted = match party::compiler::formatter::format_program_with_source(
-            &program, &source,
-        ) {
-            Ok(formatted) => formatted,
-            Err(span) => {
-                let (line, col) = party::compiler::errors::offset_to_line_col(&source, span.start);
-                eprintln!(
-                    "{}:{line}:{col}: cannot format PVerifier syntax (proofs, invariants, `pure` functions, contracts)",
-                    file.display()
-                );
-                return 1;
-            }
+        let Some((source, formatted)) = format_file(file) else {
+            return 1;
         };
         if formatted == source {
             continue;
         }
-        if check {
-            unformatted.push(file.clone());
-        } else if let Err(e) = std::fs::write(file, &formatted) {
-            eprintln!("Error writing {}: {e}", file.display());
-            return 1;
-        } else {
-            println!("Formatted {}", file.display());
-            formatted_count += 1;
+        if diff {
+            let name = file.display().to_string();
+            let changes = similar::TextDiff::from_lines(&source, &formatted);
+            print!("{}", changes.unified_diff().header(&name, &name));
         }
+        if write {
+            if let Err(e) = std::fs::write(file, &formatted) {
+                eprintln!("Error writing {}: {e}", file.display());
+                return 1;
+            }
+            println!("Formatted {}", file.display());
+        }
+        unformatted.push(file);
     }
 
+    if write {
+        match unformatted.len() {
+            0 => println!("All {} files already formatted.", files.len()),
+            n => println!("Formatted {n} of {} files.", files.len()),
+        }
+        return 0;
+    }
     if check {
         if unformatted.is_empty() {
             println!("All {} files are formatted.", files.len());
-            return 0;
+        } else {
+            eprintln!("The following files need formatting:");
+            for f in &unformatted {
+                eprintln!("  {}", f.display());
+            }
         }
-        eprintln!("The following files need formatting:");
-        for f in &unformatted {
-            eprintln!("  {}", f.display());
+    }
+    i32::from(!unformatted.is_empty())
+}
+
+/// The text of `file` and its formatted text, or `None` once the reason it
+/// cannot be formatted is reported.
+fn format_file(file: &Path) -> Option<(String, String)> {
+    use party::compiler::errors::offset_to_line_col;
+
+    let source = match std::fs::read_to_string(file) {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("Error reading {}: {e}", file.display());
+            return None;
         }
-        return 1;
+    };
+    let tokens = match party::compiler::lexer::lex(&source) {
+        Ok(t) => t,
+        Err(e) => {
+            let (line, col) = offset_to_line_col(&source, e.offset);
+            eprintln!(
+                "{}:{line}:{col}: lexer error: unexpected token '{}'",
+                file.display(),
+                e.text
+            );
+            return None;
+        }
+    };
+    let mut parser = party::compiler::parser::Parser::new(tokens, source.clone());
+    let program = match parser.parse_program() {
+        Ok(p) => p,
+        Err(e) => {
+            let (line, col) = offset_to_line_col(&source, e.span.start);
+            eprintln!("{}:{line}:{col}: parse error: {e}", file.display());
+            return None;
+        }
+    };
+    match party::compiler::formatter::format_program_with_source(&program, &source) {
+        Ok(formatted) => Some((source, formatted)),
+        Err(span) => {
+            let (line, col) = offset_to_line_col(&source, span.start);
+            eprintln!(
+                "{}:{line}:{col}: cannot format PVerifier syntax (proofs, invariants, `pure` functions, contracts)",
+                file.display()
+            );
+            None
+        }
     }
-    if formatted_count == 0 {
-        println!("All {} files already formatted.", files.len());
-    } else {
-        println!("Formatted {} of {} files.", formatted_count, files.len());
-    }
-    0
 }

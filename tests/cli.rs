@@ -1,7 +1,7 @@
 //! The `party` command as a process, as a shell runs it.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 /// Runs `party verify` with `args` on a project of one file, `source`, kept
 /// in a directory named `name`. Returns what Party printed to stdout.
@@ -17,6 +17,53 @@ fn verify(name: &str, source: &str, args: &[&str]) -> String {
         .output()
         .unwrap();
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// A fresh directory `name` holding `files`, as (path, text) pairs.
+fn scratch(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir); // what an earlier run left, if anything
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+/// Runs `party format` on `path` with `args`.
+fn format(path: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_party"))
+        .arg("format")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+const UNFORMATTED: &str = "event   eDone ;\nmachine Main { start state S { } }\n";
+
+#[test]
+fn format_diff_shows_the_changes_and_makes_none() {
+    let dir = scratch("format-diff", &[("main.p", UNFORMATTED)]);
+    let file = dir.join("main.p");
+    let output = format(&dir, &["--diff"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let name = file.display();
+    assert!(
+        stdout.starts_with(&format!("--- {name}\n+++ {name}\n@@ ")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\n-event   eDone ;\n"), "{stdout}");
+    assert!(stdout.contains("\n+event eDone;\n"), "{stdout}");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), UNFORMATTED);
+
+    // Once the files are formatted, there is nothing to show.
+    assert!(format(&dir, &[]).status.success());
+    let output = format(&dir, &["--diff"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
 }
 
 /// Main pings itself forever, so every run takes all the steps it may.
