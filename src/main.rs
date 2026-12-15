@@ -70,8 +70,9 @@ enum Command {
     ///
     /// On finding a bug, prints a counterexample trace and saves the
     /// schedule to <test>.prun in the project directory for deterministic
-    /// replay. Otherwise reports how many states and event handlers the runs
-    /// reached, and names those no run reached.
+    /// replay. Otherwise reports how many runs stopped before the program
+    /// finished, how many states and event handlers the runs reached, and
+    /// names those no run reached.
     ///
     /// Examples:
     ///   party verify myproject/
@@ -234,6 +235,7 @@ fn run_verify(
     );
     if result.ok {
         println!("... Found 0 bugs.");
+        report_cut_short(&result, config.max_steps);
         report_coverage(&result.coverage, full_coverage);
         println!("{SEPARATOR}");
         return 0;
@@ -256,6 +258,26 @@ fn run_verify(
     }
     println!("{SEPARATOR}");
     1
+}
+
+/// Counts the runs that stopped before the program finished, which a clean
+/// check covers only up to where they stopped.
+fn report_cut_short(result: &CheckResult, max_steps: usize) {
+    let runs = result.runs;
+    if result.runs_at_step_limit > 0 {
+        println!(
+            "... {} of {runs} runs stopped at the limit of {max_steps} steps (-s) before the program finished.",
+            result.runs_at_step_limit
+        );
+    }
+    if result.stalled_runs > 0 {
+        println!(
+            "... {} of {runs} runs stopped in a receive that Party cannot continue (a limit of Party, \
+             not a deadlock). Waiting for the event in a state that handles it, instead of in a \
+             'receive', avoids this.",
+            result.stalled_runs
+        );
+    }
 }
 
 fn report_coverage(coverage: &Coverage, full: bool) {

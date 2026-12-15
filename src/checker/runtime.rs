@@ -46,13 +46,22 @@ impl std::fmt::Display for CheckError {
     }
 }
 
+/// Why a run ended before the program finished, without a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutShort {
+    /// The run took the maximum number of scheduling steps.
+    StepLimit,
+    /// A machine waits in a `receive` that only a machine whose handler is
+    /// suspended further down the stack could satisfy (`stuck_in_receive`).
+    Stalled,
+}
+
 /// Why execution of the current handler stopped early.
 enum Interrupt {
     /// A property violation or runtime error.
     Bug(TraceKind, String),
-    /// The run ends without a verdict: the step limit was reached, or the
-    /// explored interleaving cannot continue faithfully.
-    Abort,
+    /// The run ends without a verdict.
+    Abort(CutShort),
     /// `raise`: ends the handler; the machine handles the event next.
     Raise(String, Option<PValue>),
     /// `goto`: ends the handler; the machine moves to the state next.
@@ -142,8 +151,8 @@ pub struct Runtime {
     max_steps: usize,
     /// Raised events and transitions since the last scheduling step.
     chain: usize,
-    /// Whether the run stopped at the step limit or an abort.
-    cut_short: bool,
+    /// Why the run ended before the program finished, if it did.
+    cut_short: Option<CutShort>,
     files: Arc<[SourceFile]>,
     pub tracer: Tracer,
     pub coverage: Coverage,
@@ -175,7 +184,7 @@ impl Runtime {
             steps: 0,
             max_steps: options.max_steps,
             chain: 0,
-            cut_short: false,
+            cut_short: None,
             files: options.files,
             tracer: Tracer::new(),
             coverage: Coverage::default(),
@@ -220,8 +229,8 @@ impl Runtime {
         matches!(&self.chooser, Chooser::Replay(r) if r.diverged)
     }
 
-    /// Whether the run stopped before the program finished (step limit).
-    pub fn was_cut_short(&self) -> bool {
+    /// Why the run stopped before the program finished, if it did.
+    pub fn cut_short(&self) -> Option<CutShort> {
         self.cut_short
     }
 
@@ -244,8 +253,8 @@ impl Runtime {
         };
         match self.run_test(&test) {
             Ok(()) => Ok(()),
-            Err(Interrupt::Abort) => {
-                self.cut_short = true;
+            Err(Interrupt::Abort(reason)) => {
+                self.cut_short = Some(reason);
                 Ok(())
             }
             Err(Interrupt::Bug(kind, message)) => {
@@ -358,7 +367,7 @@ impl Runtime {
     /// temperature of hot monitors.
     fn count_step(&mut self) -> Exec<()> {
         if self.steps >= self.max_steps {
-            return Err(Interrupt::Abort);
+            return Err(Interrupt::Abort(CutShort::StepLimit));
         }
         self.steps += 1;
         self.chain = 0;
@@ -836,7 +845,7 @@ impl Runtime {
     /// As in upstream P, a `halt` that a `receive` took without a case for it
     /// is raised once the handler ends, replacing how the handler ended.
     fn finish_handler(&mut self, id: usize, result: Exec<()>) -> Exec<()> {
-        if matches!(result, Err(Interrupt::Bug(..) | Interrupt::Abort)) {
+        if matches!(result, Err(Interrupt::Bug(..) | Interrupt::Abort(_))) {
             return result;
         }
         if std::mem::take(&mut self.instances[id].halt_pending) {
@@ -1257,7 +1266,7 @@ impl Runtime {
                     ));
                 }
                 // Suspended at a send or `new`, or its event has arrived.
-                _ => return Interrupt::Abort,
+                _ => return Interrupt::Abort(CutShort::Stalled),
             }
         }
         Interrupt::Bug(

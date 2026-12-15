@@ -156,6 +156,26 @@ A clean check says nothing about states that no run reached. After a clean check
 
 The test never creates its failure injector, so it checks nothing about failures. `--coverage` lists every state and event handler with the number of runs that reached it.
 
+### Runs that end early
+
+A run that stops before the program finishes is checked only up to where it stopped. After a clean check, `verify` says how many runs stopped early, and why:
+
+- **At the step limit.** A run stops after `-s` steps. A program that never finishes, such as one whose timers keep firing, stops there in every run. A bug that needs more steps needs a larger `-s`.
+- **In a receive.** At a `send` or `new`, Party may pause the machine and run other machines first, but it runs each of those handlers to its end before the paused machine goes on. When one of them waits in a `receive`, and the only machines that could run are paused in the middle of their own handlers, Party cannot go on and ends the run. Upstream P would let a paused machine continue.
+
+```
+... Found 0 bugs.
+... 10 of 62 runs stopped in a receive that Party cannot continue (a limit of Party, not a deadlock). Waiting for the event in a state that handles it, instead of in a 'receive', avoids this.
+```
+
+Clients that call a server with a `send` followed by a `receive` stall this way. A client that waits for the reply in a state does not:
+
+```p
+state WaitForReply {
+  on eReply goto Ready;
+}
+```
+
 ## Examples
 
 [`examples/`](examples) holds P models of classic distributed algorithms, each with its correctness properties written as specs:

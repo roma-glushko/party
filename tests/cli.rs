@@ -1,5 +1,99 @@
 //! The `party` command as a process, as a shell runs it.
 
+use std::path::Path;
+use std::process::Command;
+
+/// Runs `party verify` with `args` on a project of one file, `source`, kept
+/// in a directory named `name`. Returns what Party printed to stdout.
+fn verify(name: &str, source: &str, args: &[&str]) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir); // what an earlier run left, if anything
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.p"), source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_party"))
+        .arg("verify")
+        .arg(&dir)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Main pings itself forever, so every run takes all the steps it may.
+const PING_FOREVER: &str = r#"
+event Ping;
+machine Main {
+    start state Loop {
+        entry { send this, Ping; }
+        on Ping do { send this, Ping; }
+    }
+}
+"#;
+
+#[test]
+fn verify_counts_the_runs_that_stop_at_the_step_limit() {
+    let stdout = verify(
+        "step-limit",
+        PING_FOREVER,
+        &["--strategy", "random", "-i", "4", "-s", "100"],
+    );
+    assert!(
+        stdout.contains(
+            "... Found 0 bugs.\n\
+             ... 4 of 4 runs stopped at the limit of 100 steps (-s) before the program finished.\n"
+        ),
+        "{stdout}"
+    );
+}
+
+/// Two clients call a server with a send, then a receive. A run stalls when
+/// the server, about to reply to one client, lets the other client run: that
+/// client sends its request and waits for the reply, and the server can
+/// reply only once Party resumes it, which Party does after the client's
+/// handler finishes. Upstream P would resume the server.
+const RECEIVING_CLIENTS: &str = r#"
+event Req: Client;
+event Resp;
+machine Server {
+    start state Serve {
+        on Req do (client: Client) { send client, Resp; }
+    }
+}
+machine Client {
+    start state Call {
+        entry (server: Server) {
+            send server, Req, this;
+            receive { case Resp: { } }
+        }
+    }
+}
+machine Main {
+    start state Init {
+        entry {
+            var server: Server;
+            server = new Server();
+            new Client(server);
+            new Client(server);
+        }
+    }
+}
+"#;
+
+#[test]
+fn verify_counts_the_runs_that_stall_in_a_receive() {
+    let stdout = verify("stalled-receive", RECEIVING_CLIENTS, &["--strategy", "dfs"]);
+    assert!(
+        stdout.contains(
+            "... Found 0 bugs.\n\
+             ... 10 of 62 runs stopped in a receive that Party cannot continue (a limit of Party, \
+             not a deadlock). Waiting for the event in a state that handles it, instead of in a \
+             'receive', avoids this.\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("limit of 3000 steps"), "{stdout}");
+}
+
 /// As in `party lint . | head -1`: once the reader is gone, Party stops
 /// quietly, as other command-line tools do, instead of panicking.
 #[cfg(unix)]

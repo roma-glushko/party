@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::compiler::CompiledProgram;
 use coverage::Coverage;
 use program::ProgramIndex;
-use runtime::{RunOptions, Runtime};
+use runtime::{CutShort, RunOptions, Runtime};
 use scheduler::{Chooser, DfsScheduler, PctScheduler};
 use testcase::TestCase;
 use trace::{Schedule, TraceEvent};
@@ -95,6 +95,10 @@ pub struct CheckResult {
     pub tests: Vec<String>,
     /// Runs executed across all test cases.
     pub runs: usize,
+    /// Runs that stopped at `max_steps` before the program finished.
+    pub runs_at_step_limit: usize,
+    /// Runs that stalled in a `receive` (`CutShort::Stalled`).
+    pub stalled_runs: usize,
     /// The states and event handlers those runs reached.
     pub coverage: Coverage,
     /// Set when a replay asked for choices its schedule does not have, which
@@ -174,6 +178,8 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
                 return CheckResult {
                     tests: result.tests,
                     runs: result.runs,
+                    runs_at_step_limit: result.runs_at_step_limit,
+                    stalled_runs: result.stalled_runs,
                     coverage: result.coverage,
                     ..*failure
                 };
@@ -209,6 +215,11 @@ fn check_case(
         let outcome = rt.run();
         progress.runs += 1;
         progress.coverage.add_run(&rt.coverage);
+        match rt.cut_short() {
+            Some(CutShort::StepLimit) => progress.runs_at_step_limit += 1,
+            Some(CutShort::Stalled) => progress.stalled_runs += 1,
+            None => {}
+        }
         match outcome {
             Ok(()) => Ok(rt),
             Err(e) => Err(failure(case, &rt, e.message)),
@@ -218,7 +229,7 @@ fn check_case(
     let mut dfs = DfsScheduler::new(config.max_steps);
     for i in 0..dfs_runs {
         let rt = run(Chooser::Dfs(dfs), true)?;
-        let cut_short = rt.was_cut_short();
+        let cut_short = rt.cut_short().is_some();
         let Chooser::Dfs(next) = rt.into_chooser() else {
             unreachable!("a run keeps the chooser it was given");
         };

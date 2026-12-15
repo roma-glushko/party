@@ -1,0 +1,3 @@
+kind: Added
+body: After a check that finds no bug, `party verify` reports how many runs stopped before the program finished, either at the step limit (`-s`) or in a `receive` that Party cannot continue. Before, these runs counted toward "Found 0 bugs" without notice.
+time: 2026-12-15T13:06:26.763699+01:00
