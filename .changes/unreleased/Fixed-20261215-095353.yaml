@@ -1,0 +1,3 @@
+kind: Fixed
+body: Party no longer crashes on a `.p` file that is not valid UTF-8. It skips hidden files, such as the `._name.p` files macOS creates, as P does. In other files, invalid bytes are read as replacement characters, as P reads them, so a comment may contain them but code may not.
+time: 2026-12-15T09:53:53.330223+01:00
