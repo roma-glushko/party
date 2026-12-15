@@ -23,16 +23,13 @@ party verify myproject/ -t TestSafety
 Hello world example:
 
 ```p
-event Ping;
+event Ping: machine;
 event Pong;
 
 machine Pinger {
-  var ponger: machine;
-
   start state Init {
-    entry (p: machine) {
-      ponger = p;
-      send ponger, Ping;
+    entry (ponger: machine) {
+      send ponger, Ping, this;
     }
 
     on Pong do {
@@ -43,9 +40,9 @@ machine Pinger {
 
 machine Ponger {
   start state Wait {
-    on Ping do {
+    on Ping do (pinger: machine) {
       print "Ponger received Ping!";
-      send sender, Pong;
+      send pinger, Pong;
     }
   }
 }
@@ -53,11 +50,7 @@ machine Ponger {
 machine Main {
   start state Start {
     entry {
-      var ponger: machine;
-      var pinger: machine;
-
-      ponger = new Ponger();
-      pinger = new Pinger(ponger);
+      new Pinger(new Ponger());
     }
   }
 }
@@ -65,25 +58,28 @@ machine Main {
 
 ## What it does
 
-Party takes `.p` files describing state machines and specifications, then systematically explores all possible interleavings to find bugs:
+Party takes `.p` files describing state machines and specifications, then explores interleavings of the machines and their nondeterministic choices to find bugs:
 
 ```
 $ party verify examples/raft -t TestRaft
-
 .. Checking test case: TestRaft
 Starting model checking ...
+  Strategy: Hybrid, iterations per test case: 200, max steps: 3000
+... Model checking completed in 0.06s (101 runs)
 ... Found a bug.
-Error: Assertion failed: Safety violation: two leaders in term 44
+Test case: TestRaft
+Error: Assertion failed: Safety violation: two leaders in term 43
 
-=== Counterexample Trace (last 5 of 781 steps) ===
-  <778> RaftNode#1(CandidateState) send eTimeout -> RaftTimer#5
-  <779> RaftTimer#5(Active) send eTimeout -> RaftNode#1
-  <780> RaftNode#3(CandidateState) -> LeaderState
-  <781> SingleLeaderPerTerm#4(Monitoring) ERROR assert Safety violation
+=== Counterexample Trace (last 30 of 1336 steps) ===
+  ... (1306 earlier steps omitted)
+  ...
+  <1333> RaftNode#4(CandidateState) dequeue eVoteResponse
+  <1334> RaftNode#4(CandidateState) -> LeaderState
+  <1335> RaftNode#4(LeaderState) send eAppendEntries -> RaftNode#2
+  <1336> SingleLeaderPerTerm#0(Monitoring) ERROR Assertion failed: Safety violation: two leaders in term 43
 === End Trace ===
-
-Schedule saved to: examples/raft.prun
-Replay with: party verify examples/raft --replay examples/raft.prun
+Schedule saved to: examples/raft/TestRaft.prun
+Replay with: party verify examples/raft --replay examples/raft/TestRaft.prun
 ```
 
 When a bug is found, the schedule is saved to a `.prun` file for deterministic replay.
@@ -91,11 +87,35 @@ When a bug is found, the schedule is saved to a `.prun` file for deterministic r
 ## Commands
 
 ```
-party lint <path>                   Parse and type-check .p files
-party format <path> [--check]       Auto-format .p files (--check for CI)
-party verify <path> [-t test]       Run model checking
-party verify <path> --replay f.prun Replay a saved schedule
+party lint <path>                    Parse and type-check .p files
+party format <path> [--check]        Auto-format .p files (--check for CI)
+party verify <path> [options]        Run model checking
+party verify <path> --replay f.prun  Replay a saved schedule
 ```
+
+`<path>` is a `.p` file, a directory of `.p` files, or a P project: a directory with a `.pproj` file, or the `.pproj` file itself.
+
+`party format` leaves files that use PVerifier syntax (proofs, invariants, `pure` functions, contracts) unchanged and reports an error, since it cannot print that syntax yet.
+
+### Verify options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-t, --testcase <name>` | | The test to check. Required when the program declares several. The name of a parametric test checks all its instances. |
+| `-i, --iterations <n>` | 200 | Runs per test case |
+| `-s, --max-steps <n>` | 3000 | Scheduling steps per run |
+| `--strategy <name>` | `hybrid` | How runs choose interleavings: `hybrid`, `random` or `dfs` |
+| `--replay <file>` | | Replay a saved `.prun` schedule |
+
+A liveness bug is reported when a monitor stays in a hot state for more than half of `-s` steps. Upstream P allows up to 100,000 steps in the runs that check liveness, so a model that needs many steps to make progress can be reported as stuck when it is only slow. Before trusting a liveness report, check whether it persists with a larger `-s`.
+
+### Strategies
+
+- **`hybrid`** (default): half of the runs explore schedules depth-first, a phase that ends early once every schedule has been explored. The other half are random.
+- **`random`**: random choices. Every other run lets each handler finish before another machine moves, and some runs give every `$` the same answer.
+- **`dfs`**: depth-first exploration only.
+
+`dfs` runs are not fair: a machine can wait for as long as others keep running. So this strategy reports a hot monitor only when the program stops while the monitor is hot. Check liveness with `hybrid` or `random`.
 
 ## Examples
 

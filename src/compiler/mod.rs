@@ -1,4 +1,5 @@
 pub mod ast;
+mod effects;
 pub mod errors;
 pub mod formatter;
 pub mod lexer;
@@ -9,23 +10,37 @@ pub mod typecheck;
 pub mod types;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use errors::CompileError;
 
-/// Placeholder for a successfully compiled P program.
-#[derive(Debug)]
+/// A parsed and type-checked P program.
+#[derive(Debug, Clone)]
 pub struct CompiledProgram {
     pub programs: Vec<ast::Program>,
+    /// The program's source files, numbered as `Span::file` numbers them.
+    pub files: Arc<[SourceFile]>,
+}
+
+impl CompiledProgram {
+    /// Wraps already-parsed programs whose source files are not known.
+    pub fn from_programs(programs: Vec<ast::Program>) -> Self {
+        Self {
+            programs,
+            files: Arc::new([]),
+        }
+    }
 }
 
 /// Compile the program at `path`: a P project (a `.pproj` file, or a directory
-/// holding one) or a directory of `.p` files.
+/// holding one), a directory of `.p` files, or a single `.p` file.
 pub fn compile(path: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
     let files = project::source_files(path).map_err(|e| vec![e])?;
     compile_files(&files)
 }
 
 /// A source file of a program: where it is, and its text.
+#[derive(Debug, Clone)]
 pub struct SourceFile {
     pub path: PathBuf,
     pub text: String,
@@ -41,7 +56,11 @@ pub fn compile_files(paths: &[PathBuf]) -> Result<CompiledProgram, Vec<CompileEr
             text,
         });
     }
+    compile_sources(files)
+}
 
+/// Compile source files already in memory as one program.
+pub fn compile_sources(files: Vec<SourceFile>) -> Result<CompiledProgram, Vec<CompileError>> {
     // Phase 1: Lex all sources. Each token's span records its file's index.
     let mut all_tokens = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -78,7 +97,10 @@ pub fn compile_files(paths: &[PathBuf]) -> Result<CompiledProgram, Vec<CompileEr
     // Phase 3: Type check
     typecheck::check_program(&programs, &files)?;
 
-    Ok(CompiledProgram { programs })
+    Ok(CompiledProgram {
+        programs,
+        files: files.into(),
+    })
 }
 
 /// The text of a P source file, read as P reads it (.NET's `File.ReadAllText`):

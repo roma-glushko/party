@@ -1,0 +1,3 @@
+kind: Fixed
+body: '`party verify` now reports integer division by zero as a bug. Before, the run went on.'
+time: 2026-12-15T10:11:24.590481+01:00

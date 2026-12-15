@@ -22,6 +22,8 @@ pub struct Parser {
     source: String,
     /// The file the tokens are from, given to every span made from several.
     file: usize,
+    /// See `Program::skipped`.
+    skipped: Vec<Span>,
 }
 
 impl Parser {
@@ -32,6 +34,7 @@ impl Parser {
             pos: 0,
             source,
             file,
+            skipped: Vec::new(),
         }
     }
 
@@ -152,7 +155,10 @@ impl Parser {
         while !self.at_end() {
             decls.push(self.parse_top_decl()?);
         }
-        Ok(Program { decls })
+        Ok(Program {
+            decls,
+            skipped: std::mem::take(&mut self.skipped),
+        })
     }
 
     // ---- Top-level declarations ----
@@ -183,7 +189,12 @@ impl Parser {
                 | Token::Lemma
                 | Token::Theorem
                 | Token::Pure,
-            ) => self.skip_pverifier_decl(),
+            ) => {
+                let start = self.peek_span().start;
+                let decl = self.skip_pverifier_decl()?;
+                self.skipped.push(self.span_from(start));
+                Ok(decl)
+            }
             _ => Err(self.error(format!(
                 "expected top-level declaration, got {}",
                 self.current_desc()
@@ -556,10 +567,12 @@ impl Parser {
             || self.peek() == Some(&Token::Ensures)
         {
             // PVerifier foreign fun with return/requires/ensures
+            let clauses = self.peek_span().start;
             while self.peek() != Some(&Token::Semi) && !self.at_end() {
                 self.advance();
             }
             self.try_consume(&Token::Semi);
+            self.skipped.push(self.span_from(clauses));
             Ok(FunDecl {
                 name,
                 params,
@@ -1073,9 +1086,12 @@ impl Parser {
                 let collection = self.parse_expr(0)?;
                 self.expect(&Token::RParen)?;
                 // Skip optional invariant clauses (PVerifier)
-                while self.try_consume(&Token::Invariant).is_some() {
+                while self.peek() == Some(&Token::Invariant) {
+                    let clause = self.peek_span().start;
+                    self.advance();
                     self.parse_expr(0)?;
                     self.expect(&Token::Semi)?;
+                    self.skipped.push(self.span_from(clause));
                 }
                 let body = self.parse_statement()?;
                 Ok(Stmt::Foreach {
@@ -1822,8 +1838,9 @@ impl Parser {
         };
 
         // Optional: pairwise or (N wise)
+        let mut coverage = None;
         if self.try_consume(&Token::Pairwise).is_some() {
-            // skip
+            coverage = Some(TestCoverage::Pairwise);
         } else if self.peek() == Some(&Token::LParen)
             && matches!(self.lookahead(1), Some(Token::IntLiteral))
             && matches!(self.lookahead(2), Some(Token::Wise))
@@ -1838,6 +1855,7 @@ impl Parser {
             }
             self.advance(); // wise
             self.expect(&Token::RParen)?;
+            coverage = Some(TestCoverage::Wise(n_val));
         }
 
         let (name, _) = self.expect_iden()?;
@@ -1854,9 +1872,11 @@ impl Parser {
         let module_expr = self.parse_mod_expr()?;
 
         // Optional: refines modExpr
-        if self.try_consume(&Token::Refines).is_some() {
-            let _refines = self.parse_mod_expr()?;
-        }
+        let refines = if self.try_consume(&Token::Refines).is_some() {
+            Some(self.parse_mod_expr()?)
+        } else {
+            None
+        };
 
         self.expect(&Token::Semi)?;
         Ok(TopDecl::TestDecl(TestDecl {
@@ -1865,6 +1885,8 @@ impl Parser {
             module_expr,
             params,
             assume_expr,
+            coverage,
+            refines,
             span: self.span_from(start),
         }))
     }
@@ -1882,15 +1904,15 @@ impl Parser {
                 match self.peek() {
                     Some(Token::True) => {
                         self.advance();
-                        values.push(1);
+                        values.push(ParamValue::Bool(true));
                     }
                     Some(Token::False) => {
                         self.advance();
-                        values.push(0);
+                        values.push(ParamValue::Bool(false));
                     }
                     _ => {
                         let (v, _) = self.parse_int_literal()?;
-                        values.push(v);
+                        values.push(ParamValue::Int(v));
                     }
                 }
                 if self.try_consume(&Token::Comma).is_none() {

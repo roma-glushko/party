@@ -1,0 +1,3 @@
+kind: Added
+body: '`party format` formats the files of a P project: given a `.pproj` file, or a directory that contains one, it formats the files the project lists. Before, it formatted only the `.p` files directly inside the given directory, so it found none in upstream P projects, which keep their files in `PSrc`, `PSpec` and `PTst`.'
+time: 2026-12-15T10:11:30.58407+01:00

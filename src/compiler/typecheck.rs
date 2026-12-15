@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 
 use super::SourceFile;
 use super::ast::*;
+use super::effects;
 use super::errors::CompileError;
 use super::token::Span;
 use super::types::PResolvedType;
@@ -77,13 +78,6 @@ struct FunctionInfo {
     params: Vec<(String, PResolvedType)>,
     ret_type: Option<PResolvedType>,
     is_foreign: bool,
-    // Capabilities (populated during purity propagation)
-    can_send: bool,
-    can_raise: bool,
-    can_change_state: bool,
-    can_create: bool,
-    can_receive: bool,
-    is_nondeterministic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +101,8 @@ struct TypeChecker<'a> {
     interfaces: IndexMap<String, Option<PResolvedType>>,
     event_sets: IndexMap<String, Vec<String>>,
     global_params: IndexMap<String, PResolvedType>,
-    /// Global function ASTs for purity analysis.
+    /// Global function ASTs: what a call resolves to when the calling machine
+    /// has no method of that name.
     global_funs_ast: IndexMap<String, FunDecl>,
     /// Machine method ASTs, keyed `Machine::name`: with `global_funs_ast`,
     /// what a call or a named entry resolves to.
@@ -211,8 +206,11 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // Phase 5: Propagate purity and check capability restrictions
-        self.propagate_purity(programs);
+        // Phase 5: What handlers and monitors can do through the functions
+        // they call
+        for (message, span) in effects::violations(programs) {
+            self.err(message, span);
+        }
 
         if self.errors.is_empty() {
             Ok(())
@@ -257,26 +255,8 @@ impl<'a> TypeChecker<'a> {
                 self.register_function(f, None);
                 self.global_funs_ast.insert(f.name.clone(), f.clone());
             }
-            TopDecl::TestDecl(t) => {
-                // Validate parametric test declarations
-                if let Some(params) = &t.params {
-                    for param in params {
-                        // Check for duplicate values in range
-                        let mut seen = HashSet::new();
-                        for val in &param.values {
-                            if !seen.insert(val) {
-                                self.err(
-                                    format!(
-                                        "duplicate value {} in parameter range for '{}'",
-                                        val, param.name
-                                    ),
-                                    t.span,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            // Checked with the bodies, once every global parameter is known.
+            TopDecl::TestDecl(_) => {}
             TopDecl::GlobalParamDecl(gp) => {
                 // Register global parameters as known variables
                 let ty = self.resolve_type_at(&gp.ty, gp.span);
@@ -641,12 +621,6 @@ impl<'a> TypeChecker<'a> {
                 params: params.clone(),
                 ret_type: ret_type.clone(),
                 is_foreign: f.is_foreign,
-                can_send: false,
-                can_raise: false,
-                can_change_state: false,
-                can_create: false,
-                can_receive: false,
-                is_nondeterministic: false,
             },
         );
         // Also insert with simple name for lookup
@@ -656,14 +630,16 @@ impl<'a> TypeChecker<'a> {
                 params,
                 ret_type,
                 is_foreign: f.is_foreign,
-                can_send: false,
-                can_raise: false,
-                can_change_state: false,
-                can_create: false,
-                can_receive: false,
-                is_nondeterministic: false,
             },
         );
+    }
+
+    /// Spec monitors must be deterministic: they judge an execution, they
+    /// don't take part in it.
+    fn forbid_choice_in_spec(&mut self, ctx: &FnContext, span: Span) {
+        if ctx.is_spec {
+            self.err("spec machine cannot make nondeterministic choices", span);
+        }
     }
 
     // ---- Type resolution ----
@@ -869,6 +845,7 @@ impl<'a> TypeChecker<'a> {
             TopDecl::MachineDecl(m) | TopDecl::SpecMachineDecl(m) => {
                 self.check_machine_bodies(m);
             }
+            TopDecl::TestDecl(t) => self.check_test_params(t),
             TopDecl::FunDecl(f) => {
                 if let Some(body) = &f.body {
                     let ctx = FnContext {
@@ -878,7 +855,7 @@ impl<'a> TypeChecker<'a> {
                         ret_type: f.ret_type.as_ref().map(|t| self.resolve_type(t)),
                         in_loop: false,
                         is_entry: false,
-                        is_exit: false,
+                        mid_transition: None,
                         is_handler: false,
                     };
                     let mut locals = HashMap::new();
@@ -900,6 +877,86 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// A parametric test gives declared global parameters lists of values of
+    /// their type, each parameter once, and may filter the combinations with
+    /// a bool `assume` condition.
+    fn check_test_params(&mut self, t: &TestDecl) {
+        let Some(ranges) = &t.params else { return };
+        let mut assigned = HashSet::new();
+        for range in ranges {
+            if !assigned.insert(&range.name) {
+                self.err(
+                    format!(
+                        "test '{}' assigns parameter '{}' more than once",
+                        t.name, range.name
+                    ),
+                    t.span,
+                );
+            }
+            let mut seen = HashSet::new();
+            for value in &range.values {
+                if !seen.insert(value) {
+                    self.err(
+                        format!(
+                            "duplicate value {value} in parameter range for '{}'",
+                            range.name
+                        ),
+                        t.span,
+                    );
+                }
+            }
+            let Some(declared) = self.global_params.get(&range.name).cloned() else {
+                self.err(
+                    format!(
+                        "test '{}' assigns '{}', which is not declared as a global `param`",
+                        t.name, range.name
+                    ),
+                    t.span,
+                );
+                continue;
+            };
+            let mistyped = range.values.iter().find(|value| {
+                let ty = match value {
+                    ParamValue::Int(_) => PResolvedType::Int,
+                    ParamValue::Bool(_) => PResolvedType::Bool,
+                };
+                !declared.is_assignable_from(&ty)
+            });
+            if let Some(value) = mistyped {
+                self.err(
+                    format!("parameter '{}' is declared as {declared}, but test '{}' gives it the value {value}", range.name, t.name),
+                    t.span,
+                );
+            }
+        }
+        // The parser already rejects t < 1.
+        if let Some(TestCoverage::Wise(n)) = t.coverage
+            && n as usize > ranges.len()
+        {
+            self.err(
+                format!(
+                    "({n} wise) coverage needs at least {n} parameters, but test '{}' has {}",
+                    t.name,
+                    ranges.len()
+                ),
+                t.span,
+            );
+        }
+        if let Some(assume) = &t.assume_expr {
+            let ctx = FnContext {
+                machine: None,
+                is_spec: false,
+                fn_name: format!("test '{}'", t.name),
+                ret_type: None,
+                in_loop: false,
+                is_entry: false,
+                mid_transition: None,
+                is_handler: false,
+            };
+            self.check_condition("assume", assume, &ctx, &mut HashMap::new());
+        }
+    }
+
     fn check_machine_bodies(&mut self, m: &MachineDecl) {
         let machine = self.machines.get(&m.name).cloned().unwrap();
 
@@ -913,7 +970,7 @@ impl<'a> TypeChecker<'a> {
                     ret_type: f.ret_type.as_ref().map(|t| self.resolve_type(t)),
                     in_loop: false,
                     is_entry: false,
-                    is_exit: false,
+                    mid_transition: None,
                     is_handler: false,
                 };
                 let mut locals = HashMap::new();
@@ -963,7 +1020,7 @@ impl<'a> TypeChecker<'a> {
                                 ret_type: None,
                                 in_loop: false,
                                 is_entry: true,
-                                is_exit: false,
+                                mid_transition: None,
                                 is_handler: true,
                             };
                             let mut locals = HashMap::new();
@@ -1007,7 +1064,7 @@ impl<'a> TypeChecker<'a> {
                                 ret_type: None,
                                 in_loop: false,
                                 is_entry: false,
-                                is_exit: true,
+                                mid_transition: Some("exit handler"),
                                 is_handler: true,
                             };
                             let mut locals = HashMap::new();
@@ -1058,7 +1115,7 @@ impl<'a> TypeChecker<'a> {
                                 ret_type: None,
                                 in_loop: false,
                                 is_entry: false,
-                                is_exit: false,
+                                mid_transition: None,
                                 is_handler: true,
                             };
                             let mut locals = HashMap::new();
@@ -1121,7 +1178,7 @@ impl<'a> TypeChecker<'a> {
                                 ret_type: None,
                                 in_loop: false,
                                 is_entry: false,
-                                is_exit: false, // goto-with handlers can use receive
+                                mid_transition: Some("transition handler"),
                                 is_handler: true,
                             };
                             let mut locals = HashMap::new();
@@ -1158,8 +1215,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// P requires the condition of an `if` or `while` to be a `bool`, which a
-    /// typedef of `bool` is. `any` and `void` pass, as they do for `assert`.
+    /// P requires the condition of an `if` or `while`, and a parametric test's
+    /// `assume`, to be a `bool`, which a typedef of `bool` is. `any` and `void`
+    /// pass, as they do for `assert`.
     fn check_condition(
         &mut self,
         statement: &str,
@@ -1335,7 +1393,7 @@ impl<'a> TypeChecker<'a> {
                         ret_type: ctx.ret_type.clone(),
                         in_loop: true,
                         is_entry: ctx.is_entry,
-                        is_exit: ctx.is_exit,
+                        mid_transition: ctx.mid_transition,
                         is_handler: ctx.is_handler,
                     }
                 };
@@ -1398,7 +1456,7 @@ impl<'a> TypeChecker<'a> {
                     ret_type: ctx.ret_type.clone(),
                     in_loop: true,
                     is_entry: ctx.is_entry,
-                    is_exit: ctx.is_exit,
+                    mid_transition: ctx.mid_transition,
                     is_handler: ctx.is_handler,
                 };
                 self.check_stmt(body, &loop_ctx, locals);
@@ -1488,8 +1546,8 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Stmt::Raise { event, args, span } => {
-                if ctx.is_exit {
-                    self.err("cannot raise event in exit handler", *span);
+                if let Some(role) = ctx.mid_transition {
+                    self.err(format!("{role}s cannot raise events"), *span);
                 }
                 let _ev_ty = self.infer_expr_type(event, ctx, locals);
                 // Check for raising null event
@@ -1603,8 +1661,8 @@ impl<'a> TypeChecker<'a> {
                 payload,
                 span,
             } => {
-                if ctx.is_exit {
-                    self.err("cannot use goto in exit handler", *span);
+                if let Some(role) = ctx.mid_transition {
+                    self.err(format!("{role}s cannot change state"), *span);
                 }
                 // As in P: a missing state is reported before the payload's own
                 // errors, a payload that does not fit the state's entry after them.
@@ -1826,7 +1884,10 @@ impl<'a> TypeChecker<'a> {
             Expr::NullLit(_) => PResolvedType::Null,
             Expr::This(_) => PResolvedType::Machine,
             Expr::HaltEvent(_) => PResolvedType::Event,
-            Expr::Nondet(_) | Expr::FairNondet(_) => PResolvedType::Bool,
+            Expr::Nondet(span) | Expr::FairNondet(span) => {
+                self.forbid_choice_in_spec(ctx, *span);
+                PResolvedType::Bool
+            }
 
             Expr::Iden(name, span) => {
                 // Check locals, then machine fields, then enum elements, then events
@@ -2133,6 +2194,7 @@ impl<'a> TypeChecker<'a> {
             }
 
             Expr::Choose(arg, span) => {
+                self.forbid_choice_in_spec(ctx, *span);
                 if let Some(a) = arg {
                     // Static check: choose(literal > 10000) is an error
                     if let Expr::IntLit(n, _) = a.as_ref()
@@ -2354,258 +2416,6 @@ impl<'a> TypeChecker<'a> {
             _ => false,
         }
     }
-
-    // ---- Phase 5: Purity propagation ----
-
-    fn propagate_purity(&mut self, programs: &[Program]) {
-        // Scan all function/handler bodies for capability-bearing statements
-        for prog in programs {
-            for decl in &prog.decls {
-                if let TopDecl::MachineDecl(m) | TopDecl::SpecMachineDecl(m) = decl {
-                    let is_spec = m.is_spec;
-                    for state in &m.body.states {
-                        for item in &state.items {
-                            match item {
-                                StateBodyItem::Exit(ee) => {
-                                    if let Some(handler) = &ee.anon_handler {
-                                        self.check_exit_purity(&handler.body, &m.name, &state.name);
-                                    }
-                                    if let Some(fn_name) = &ee.fun_name {
-                                        self.check_named_exit_purity(
-                                            fn_name,
-                                            &m.name,
-                                            &state.name,
-                                            ee.span,
-                                        );
-                                    }
-                                }
-                                StateBodyItem::OnEventGotoState(on) => {
-                                    if let Some(handler) = &on.with_anon_handler {
-                                        self.check_exit_purity(&handler.body, &m.name, &state.name);
-                                    }
-                                    if let Some(fn_name) = &on.with_fun_name {
-                                        self.check_named_exit_purity(
-                                            fn_name,
-                                            &m.name,
-                                            &state.name,
-                                            on.span,
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    // For spec machines, check all functions don't have forbidden capabilities
-                    if is_spec {
-                        for f in &m.body.funs {
-                            if let Some(body) = &f.body {
-                                self.check_spec_purity(body, &m.name, &f.name, &mut Vec::new());
-                            }
-                        }
-                        for state in &m.body.states {
-                            for item in &state.items {
-                                match item {
-                                    StateBodyItem::Entry(ee) => {
-                                        if let Some(h) = &ee.anon_handler {
-                                            self.check_spec_purity(
-                                                &h.body,
-                                                &m.name,
-                                                &state.name,
-                                                &mut Vec::new(),
-                                            );
-                                        }
-                                    }
-                                    StateBodyItem::OnEventDoAction(on) => {
-                                        if let Some(h) = &on.anon_handler {
-                                            self.check_spec_purity(
-                                                &h.body,
-                                                &m.name,
-                                                &state.name,
-                                                &mut Vec::new(),
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn check_exit_purity(&mut self, body: &FunctionBody, machine: &str, state: &str) {
-        for stmt in &body.stmts {
-            self.check_exit_stmt(stmt, machine, state);
-        }
-    }
-
-    fn check_exit_stmt(&mut self, stmt: &Stmt, machine: &str, state: &str) {
-        match stmt {
-            Stmt::Raise { span, .. } => {
-                self.err(
-                    format!("cannot raise event in exit/transition handler of state '{state}' in machine '{machine}'"),
-                    *span,
-                );
-            }
-            Stmt::Goto { span, .. } => {
-                self.err(
-                    format!("cannot use goto in exit/transition handler of state '{state}' in machine '{machine}'"),
-                    *span,
-                );
-            }
-            Stmt::Receive { .. } => {
-                // receive IS allowed in exit handlers (unlike raise/goto)
-            }
-            Stmt::Compound(stmts, _) => {
-                for s in stmts {
-                    self.check_exit_stmt(s, machine, state);
-                }
-            }
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.check_exit_stmt(then_branch, machine, state);
-                if let Some(eb) = else_branch {
-                    self.check_exit_stmt(eb, machine, state);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
-                self.check_exit_stmt(body, machine, state);
-            }
-            _ => {}
-        }
-    }
-
-    fn check_named_exit_purity(&mut self, fn_name: &str, machine: &str, state: &str, span: Span) {
-        // Check if the named function contains forbidden operations
-        let Some(finfo) = self.functions.get(fn_name) else {
-            return;
-        };
-        let (can_raise, can_change_state) = (finfo.can_raise, finfo.can_change_state);
-        if can_raise {
-            self.err(
-                format!("exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot raise events"),
-                span,
-            );
-        }
-        if can_change_state {
-            self.err(
-                format!("exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot change state"),
-                span,
-            );
-        }
-    }
-
-    fn check_spec_purity(
-        &mut self,
-        body: &FunctionBody,
-        machine: &str,
-        context: &str,
-        calls: &mut Vec<String>,
-    ) {
-        for stmt in &body.stmts {
-            self.check_spec_stmt(stmt, machine, context, calls);
-        }
-    }
-
-    /// `calls` is the chain of global functions through which `stmt` is reached.
-    /// Phase 4 already reports a send, new, announce or receive written in the
-    /// monitor itself (exit handlers included), so this pass reports one only
-    /// when it is reached through a call, since Phase 4 checks a global function
-    /// as an ordinary one. A function already in the chain is not entered again,
-    /// so recursion ends.
-    fn check_spec_stmt(
-        &mut self,
-        stmt: &Stmt,
-        machine: &str,
-        context: &str,
-        calls: &mut Vec<String>,
-    ) {
-        match stmt {
-            Stmt::Send { span, .. } if !calls.is_empty() => {
-                self.err(
-                    format!("spec machine '{machine}' cannot send events (in {context})"),
-                    *span,
-                );
-            }
-            Stmt::CtorStmt { span, .. } if !calls.is_empty() => {
-                self.err(
-                    format!("spec machine '{machine}' cannot create machines (in {context})"),
-                    *span,
-                );
-            }
-            Stmt::Announce { span, .. } if !calls.is_empty() => {
-                self.err(
-                    format!("spec machine '{machine}' cannot announce events (in {context})"),
-                    *span,
-                );
-            }
-            Stmt::Receive { span, .. } if !calls.is_empty() => {
-                self.err(
-                    format!("spec machine '{machine}' cannot use receive (in {context})"),
-                    *span,
-                );
-            }
-            Stmt::Compound(stmts, _) => {
-                for s in stmts {
-                    self.check_spec_stmt(s, machine, context, calls);
-                }
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                span,
-            } => {
-                // Check for nondeterminism ($) in spec monitors
-                if self.expr_contains_nondet(cond) {
-                    self.err(
-                        format!(
-                            "spec machine '{machine}' cannot use nondeterminism (in {context})"
-                        ),
-                        *span,
-                    );
-                }
-                self.check_spec_stmt(then_branch, machine, context, calls);
-                if let Some(eb) = else_branch {
-                    self.check_spec_stmt(eb, machine, context, calls);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::Foreach { body, .. } => {
-                self.check_spec_stmt(body, machine, context, calls);
-            }
-            Stmt::FunCall { name, .. } if !calls.contains(name) => {
-                // Check if the called function contains forbidden operations
-                if let Some(fun) = self.global_funs_ast.get(name).cloned()
-                    && let Some(body) = &fun.body
-                {
-                    calls.push(name.clone());
-                    let context = format!("function '{name}' called from {context}");
-                    self.check_spec_purity(body, machine, &context, calls);
-                    calls.pop();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn expr_contains_nondet(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Nondet(_) => true,
-            Expr::Choose(_, _) => true,
-            Expr::Paren(inner, _) | Expr::Neg(inner, _) | Expr::Not(inner, _) => {
-                self.expr_contains_nondet(inner)
-            }
-            Expr::BinOp(_, l, r, _) => self.expr_contains_nondet(l) || self.expr_contains_nondet(r),
-            _ => false,
-        }
-    }
 }
 
 /// Whether an argument of type `actual` can be judged against a parameter of
@@ -2656,7 +2466,7 @@ fn mentions(ty: &PResolvedType, pred: &dyn Fn(&PResolvedType) -> bool) -> bool {
         }
 }
 
-// FnContext is defined inside impl but let's keep it as a standalone struct
+/// Where the statements being checked run.
 struct FnContext {
     machine: Option<String>,
     is_spec: bool,
@@ -2664,6 +2474,8 @@ struct FnContext {
     ret_type: Option<PResolvedType>,
     in_loop: bool,
     is_entry: bool,
-    is_exit: bool,
+    /// The role of an exit or `with` handler. Both run in the middle of a
+    /// transition, so they can't raise events or change state.
+    mid_transition: Option<&'static str>,
     is_handler: bool,
 }

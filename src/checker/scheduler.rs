@@ -1,256 +1,227 @@
-//! Scheduling strategies for systematic exploration of P programs.
-//! Implements a DFS strategy that mirrors PChecker's exhaustive exploration.
+//! Sources of the nondeterministic choices a run makes: which machine runs
+//! next, `$`/`$$` booleans and `choose` indices.
+//!
+//! Every choice point with more than one option goes through a `Chooser`, so a
+//! run is fully determined by the sequence of choices it made. That sequence is
+//! what DFS enumerates and what a `.prun` file replays.
 
-use log::{debug, trace};
+use rand::RngExt;
+use rand::rngs::ThreadRng;
 
-/// A choice at a given depth level.
+use super::trace::Choice;
+
+/// Exhaustive depth-first enumeration of choice sequences.
+///
+/// The stack holds, for every choice point on the current path, how many
+/// options it had and which one this path takes. A new iteration replays the
+/// stack as a prefix and takes the first option at every choice point beyond
+/// it; `prepare_for_next_iteration` then advances the deepest choice point that
+/// still has untried options.
 #[derive(Debug, Clone)]
-struct Choice<T: Clone> {
-    value: T,
-    is_done: bool,
+pub struct DfsScheduler {
+    stack: Vec<Frame>,
+    /// Index of the next choice point in the current iteration.
+    pos: usize,
+    max_depth: usize,
+    /// Set when a path went deeper than `max_depth`; the subtrees below were
+    /// then only sampled, so the search cannot claim to be complete.
+    truncated: bool,
 }
 
-/// DFS scheduling strategy with backtracking.
-/// Maintains three stacks for exhaustive exploration:
-/// 1. Schedule stack — which machine to step next
-/// 2. Boolean nondet stack — outcomes of $ and $$ choices
-/// 3. Integer nondet stack — outcomes of choose(n) choices
-pub struct DfsScheduler {
-    schedule_stack: Vec<Vec<Choice<usize>>>,
-    bool_nondet_stack: Vec<Vec<Choice<bool>>>,
-    int_nondet_stack: Vec<Vec<Choice<i64>>>,
-    sch_index: usize,
-    bool_index: usize,
-    int_index: usize,
-    scheduled_steps: usize,
-    max_steps: usize,
-    exhausted: bool,
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    options: usize,
+    chosen: usize,
 }
 
 impl DfsScheduler {
-    pub fn new(max_steps: usize) -> Self {
+    pub fn new(max_depth: usize) -> Self {
         Self {
-            schedule_stack: Vec::new(),
-            bool_nondet_stack: Vec::new(),
-            int_nondet_stack: Vec::new(),
-            sch_index: 0,
-            bool_index: 0,
-            int_index: 0,
-            scheduled_steps: 0,
-            max_steps,
-            exhausted: false,
+            stack: Vec::new(),
+            pos: 0,
+            max_depth,
+            truncated: false,
         }
     }
 
-    pub fn is_exhausted(&self) -> bool {
-        self.exhausted
-    }
-
-    pub fn get_next_operation(&mut self, enabled: &[usize]) -> Option<usize> {
-        if enabled.is_empty() {
-            return None;
-        }
-
-        self.scheduled_steps += 1;
-        if self.scheduled_steps > self.max_steps {
-            return None;
-        }
-
-        if self.sch_index < self.schedule_stack.len() {
-            let pos = self.schedule_stack[self.sch_index]
-                .iter()
-                .position(|c| !c.is_done && enabled.contains(&c.value));
-            if let Some(pos) = pos {
-                self.schedule_stack[self.sch_index][pos].is_done = true;
-                let result = self.schedule_stack[self.sch_index][pos].value;
-                self.sch_index += 1;
-                trace!(
-                    "DFS schedule depth={}: chose machine {} from {:?}",
-                    self.sch_index - 1,
-                    result,
-                    enabled
-                );
-                return Some(result);
-            }
-            let result = enabled[0];
-            self.sch_index += 1;
-            Some(result)
+    /// Index of the option to take at the next choice point (`options >= 2`).
+    pub fn next(&mut self, options: usize) -> usize {
+        let chosen = if let Some(frame) = self.stack.get_mut(self.pos) {
+            // Runs are deterministic given their choices, so a replayed prefix
+            // meets the same option counts; clamp defensively all the same.
+            frame.options = options;
+            frame.chosen = frame.chosen.min(options - 1);
+            frame.chosen
+        } else if self.stack.len() < self.max_depth {
+            self.stack.push(Frame { options, chosen: 0 });
+            0
         } else {
-            let choices: Vec<Choice<usize>> = enabled
-                .iter()
-                .map(|&id| Choice {
-                    value: id,
-                    is_done: false,
-                })
-                .collect();
-            self.schedule_stack.push(choices);
-            self.schedule_stack[self.sch_index][0].is_done = true;
-            let result = enabled[0];
-            self.sch_index += 1;
-            trace!(
-                "DFS schedule depth={}: new choices {:?}, chose {}",
-                self.sch_index - 1,
-                enabled,
-                result
-            );
-            Some(result)
-        }
+            self.truncated = true;
+            0
+        };
+        self.pos += 1;
+        chosen
     }
 
-    pub fn get_next_boolean_choice(&mut self) -> Option<bool> {
-        self.scheduled_steps += 1;
-        if self.scheduled_steps > self.max_steps {
-            return None;
-        }
-
-        if self.bool_index < self.bool_nondet_stack.len() {
-            let pos = self.bool_nondet_stack[self.bool_index]
-                .iter()
-                .position(|c| !c.is_done);
-            if let Some(pos) = pos {
-                self.bool_nondet_stack[self.bool_index][pos].is_done = true;
-                let result = self.bool_nondet_stack[self.bool_index][pos].value;
-                self.bool_index += 1;
-                trace!(
-                    "DFS bool nondet depth={}: chose {}",
-                    self.bool_index - 1,
-                    result
-                );
-                return Some(result);
-            }
-            let result = self.bool_nondet_stack[self.bool_index][0].value;
-            self.bool_index += 1;
-            Some(result)
-        } else {
-            let choices = vec![
-                Choice {
-                    value: false,
-                    is_done: false,
-                },
-                Choice {
-                    value: true,
-                    is_done: false,
-                },
-            ];
-            self.bool_nondet_stack.push(choices);
-            self.bool_nondet_stack[self.bool_index][0].is_done = true;
-            self.bool_index += 1;
-            trace!(
-                "DFS bool nondet depth={}: new, chose false",
-                self.bool_index - 1
-            );
-            Some(false)
-        }
+    /// Marks the current path as cut short (for example by the step limit),
+    /// so that what lies beyond it was not explored.
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
 
-    pub fn get_next_integer_choice(&mut self, max_value: i64) -> Option<i64> {
-        self.scheduled_steps += 1;
-        if self.scheduled_steps > self.max_steps {
-            return None;
-        }
-
-        if self.int_index < self.int_nondet_stack.len() {
-            let choices = &mut self.int_nondet_stack[self.int_index];
-            if let Some(pos) = choices
-                .iter()
-                .position(|c| !c.is_done && c.value < max_value)
-            {
-                choices[pos].is_done = true;
-                let result = choices[pos].value;
-                self.int_index += 1;
-                return Some(result);
-            }
-            // All valid choices done — pick 0 (safe default within range)
-            self.int_index += 1;
-            Some(0)
-        } else {
-            let choices: Vec<Choice<i64>> = (0..max_value)
-                .map(|v| Choice {
-                    value: v,
-                    is_done: false,
-                })
-                .collect();
-            self.int_nondet_stack.push(choices);
-            if !self.int_nondet_stack[self.int_index].is_empty() {
-                self.int_nondet_stack[self.int_index][0].is_done = true;
-            }
-            self.int_index += 1;
-            Some(0)
-        }
-    }
-
+    /// Moves to the next unexplored path. Returns false once every path has
+    /// been explored.
     pub fn prepare_for_next_iteration(&mut self) -> bool {
-        if self.schedule_stack.is_empty() {
-            self.exhausted = true;
-            return false;
-        }
-
-        self.sch_index = 0;
-        self.bool_index = 0;
-        self.int_index = 0;
-        self.scheduled_steps = 0;
-
-        // Phase 1: Backtrack bool nondet stack
-        let _bool_backtracked = Self::backtrack_generic(&mut self.bool_nondet_stack);
-
-        // Phase 2: Backtrack int nondet stack
-        let _int_backtracked = Self::backtrack_generic(&mut self.int_nondet_stack);
-
-        // Phase 3: If both nondet stacks are fully explored, backtrack schedule stack
-        let bool_empty = self.bool_nondet_stack.is_empty()
-            || self
-                .bool_nondet_stack
-                .iter()
-                .all(|level| level.iter().all(|c| c.is_done));
-        let int_empty = self.int_nondet_stack.is_empty()
-            || self
-                .int_nondet_stack
-                .iter()
-                .all(|level| level.iter().all(|c| c.is_done));
-
-        if bool_empty && int_empty {
-            self.bool_nondet_stack.clear();
-            self.int_nondet_stack.clear();
-
-            if !Self::backtrack_generic(&mut self.schedule_stack) {
-                self.exhausted = true;
-                return false;
+        // Frames past the point this iteration reached belong to another path.
+        self.stack.truncate(self.pos);
+        self.pos = 0;
+        while let Some(frame) = self.stack.last_mut() {
+            if frame.chosen + 1 < frame.options {
+                frame.chosen += 1;
+                return true;
             }
-        } else {
-            // Nondet stacks still have work — reset last schedule choice
-            if let Some(last_level) = self.schedule_stack.last_mut()
-                && let Some(last_done) = last_level.iter_mut().rev().find(|c| c.is_done)
-            {
-                last_done.is_done = false;
-            }
+            self.stack.pop();
         }
-
-        debug!(
-            "DFS prepared next iteration: sch_stack_depth={}, bool_stack_depth={}, int_stack_depth={}",
-            self.schedule_stack.len(),
-            self.bool_nondet_stack.len(),
-            self.int_nondet_stack.len()
-        );
-
-        true
+        false
     }
 
-    fn backtrack_generic<T: Clone>(stack: &mut Vec<Vec<Choice<T>>>) -> bool {
-        if stack.is_empty() {
-            return false;
+    /// Whether the paths enumerated so far were explored to their ends.
+    pub fn is_complete(&self) -> bool {
+        !self.truncated
+    }
+}
+
+/// Replays a recorded choice sequence.
+#[derive(Debug, Clone)]
+pub struct Replay {
+    choices: Vec<Choice>,
+    pos: usize,
+    /// Set when the run asked for a choice the recording does not match.
+    pub diverged: bool,
+}
+
+impl Replay {
+    pub fn new(choices: Vec<Choice>) -> Self {
+        Self {
+            choices,
+            pos: 0,
+            diverged: false,
         }
-        let mut backtrack_to = None;
-        for i in (0..stack.len()).rev() {
-            if stack[i].iter().any(|c| !c.is_done) {
-                backtrack_to = Some(i);
+    }
+
+    fn next(&mut self) -> Option<Choice> {
+        let choice = self.choices.get(self.pos).copied();
+        self.pos += 1;
+        choice
+    }
+}
+
+/// Where a run's choices come from.
+pub enum Chooser {
+    /// Uniformly random choices. `bias` fixes every unfair boolean (`$`) to one
+    /// value, which reaches bugs that need the same answer many times in a row.
+    Random {
+        rng: ThreadRng,
+        bias: Option<bool>,
+    },
+    Dfs(DfsScheduler),
+    Replay(Replay),
+}
+
+impl Chooser {
+    pub fn random(bias: Option<bool>) -> Self {
+        Chooser::Random {
+            rng: rand::rng(),
+            bias,
+        }
+    }
+
+    /// Picks one of `options` (machine ids, at least two).
+    pub fn machine(&mut self, options: &[usize]) -> usize {
+        match self {
+            Chooser::Random { rng, .. } => options[rng.random_range(0..options.len())],
+            Chooser::Dfs(dfs) => options[dfs.next(options.len())],
+            Chooser::Replay(replay) => match replay.next() {
+                Some(Choice::Machine(id)) if options.contains(&id) => id,
+                _ => {
+                    replay.diverged = true;
+                    options[0]
+                }
+            },
+        }
+    }
+
+    /// A nondeterministic boolean; `fair` for `$$`, which ignores the bias.
+    pub fn boolean(&mut self, fair: bool) -> bool {
+        match self {
+            Chooser::Random { rng, bias } => match bias {
+                Some(b) if !fair => *b,
+                _ => rng.random_bool(0.5),
+            },
+            Chooser::Dfs(dfs) => dfs.next(2) == 1,
+            Chooser::Replay(replay) => match replay.next() {
+                Some(Choice::Bool(b)) => b,
+                _ => {
+                    replay.diverged = true;
+                    false
+                }
+            },
+        }
+    }
+
+    /// An index in `0..n` (`n >= 2`).
+    pub fn index(&mut self, n: usize) -> usize {
+        match self {
+            Chooser::Random { rng, .. } => rng.random_range(0..n),
+            Chooser::Dfs(dfs) => dfs.next(n),
+            Chooser::Replay(replay) => match replay.next() {
+                Some(Choice::Int(i)) if i < n => i,
+                _ => {
+                    replay.diverged = true;
+                    0
+                }
+            },
+        }
+    }
+
+    /// Whether machines are scheduled fairly, so that a monitor staying hot
+    /// for long is a liveness bug rather than an artifact of the exploration:
+    /// DFS keeps starving the same machines. Biased runs are fair, since P lets
+    /// an unfair `$` give the same answer forever.
+    pub fn is_fair(&self) -> bool {
+        matches!(self, Chooser::Random { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Enumerates every path of a tree whose shape depends on earlier choices:
+    /// a choice between 2 options, then 3 if the first was 1, else 2.
+    #[test]
+    fn dfs_visits_every_path_exactly_once() {
+        let mut dfs = DfsScheduler::new(100);
+        let mut seen = HashSet::new();
+        loop {
+            let a = dfs.next(2);
+            let b = dfs.next(if a == 1 { 3 } else { 2 });
+            let c = dfs.next(2);
+            assert!(seen.insert((a, b, c)), "path {a},{b},{c} visited twice");
+            if !dfs.prepare_for_next_iteration() {
                 break;
             }
         }
-        if let Some(level) = backtrack_to {
-            stack.truncate(level + 1);
-            true
-        } else {
-            false
-        }
+        assert_eq!(seen.len(), 2 * 2 + 3 * 2);
+        assert!(dfs.is_complete());
+    }
+
+    #[test]
+    fn dfs_reports_truncated_search() {
+        let mut dfs = DfsScheduler::new(1);
+        dfs.next(2);
+        dfs.next(2);
+        assert!(!dfs.is_complete());
     }
 }

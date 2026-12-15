@@ -1,36 +1,39 @@
-//! P program runtime: executes compiled P programs with model checking.
+//! Executes one run of a P test case: spec monitors, machine instances with
+//! their event queues and handlers, and the scheduling loop that interleaves
+//! them.
+//!
+//! Every nondeterministic decision (which machine runs, `$`, `$$`, `choose`)
+//! goes through a `Chooser` and is recorded, so a run can be replayed exactly.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
-use log::{debug, trace};
-use rand::RngExt;
+use log::debug;
 
-use super::scheduler::DfsScheduler;
-use super::value::{OrderedFloat, PValue};
+use crate::compiler::SourceFile;
 use crate::compiler::ast::*;
+use crate::compiler::errors::offset_to_line_col;
+use crate::compiler::formatter::format_expr;
+use crate::compiler::token::Span;
 
-/// Scheduling mode for the model checker.
-pub enum SchedulingMode {
-    /// Random scheduling with optional nondet bias.
-    Random { bias: Option<bool> },
-    /// Systematic DFS exploration with backtracking.
-    Dfs,
-}
+use super::program::ProgramIndex;
+use super::scheduler::{Chooser, Replay};
+use super::testcase::TestCase;
+use super::trace::{Choice, Schedule, TraceKind, Tracer};
+use super::value::{OrderedFloat, PValue};
 
-/// Outcome of executing a handler (entry, exit, event handler).
-#[derive(Debug)]
-#[allow(dead_code)]
-enum HandlerOutcome {
-    Normal,
-    Raised(String, Option<PValue>),    // event name, payload
-    GotoState(String, Option<PValue>), // state name, payload
-    Halted,
-    Return(Option<PValue>),
-    Break,
-    Continue,
-}
+/// Default bound on scheduling steps per run.
+pub const DEFAULT_MAX_STEPS: usize = 3000;
+/// Raised events and transitions a machine may chain without reaching a
+/// scheduling step before the chain is reported as an infinite loop.
+const ATOMIC_CHAIN_LIMIT: usize = 100_000;
+/// Iterations a `while` loop may run without reaching a scheduling step
+/// before it is reported as infinite.
+const LOOP_ITERATION_LIMIT: usize = 1_000_000;
+/// Largest argument `choose` accepts.
+const CHOOSE_LIMIT: i64 = 10_000;
 
-/// Error found during model checking.
+/// A bug found by a run.
 #[derive(Debug, Clone)]
 pub struct CheckError {
     pub message: String,
@@ -42,1300 +45,899 @@ impl std::fmt::Display for CheckError {
     }
 }
 
-/// Per-machine instance state.
-struct MachineInstance {
-    machine_name: String,
-    current_state: String,
-    fields: HashMap<String, PValue>,
-    event_queue: VecDeque<(String, Option<PValue>)>,
-    halted: bool,
-    is_spec: bool,
-    /// Liveness temperature: increments each step while in a hot state,
-    /// resets to 0 on transition to a cold state.
-    liveness_temperature: usize,
+/// Why execution of the current handler stopped early.
+enum Interrupt {
+    /// A property violation or runtime error.
+    Bug(TraceKind, String),
+    /// The run ends without a verdict: the step limit was reached, or the
+    /// explored interleaving cannot continue faithfully.
+    Abort,
+    /// `raise`: ends the handler; the machine handles the event next.
+    Raise(String, Option<PValue>),
+    /// `goto`: ends the handler; the machine moves to the state next.
+    Goto(String, Option<PValue>),
 }
 
-/// The P program runtime.
+type Exec<T> = Result<T, Interrupt>;
+
+fn bug<T>(message: impl Into<String>) -> Exec<T> {
+    Err(Interrupt::Bug(TraceKind::Error, message.into()))
+}
+
+/// Local control flow of a statement.
+enum Flow {
+    Normal,
+    Return(Option<PValue>),
+    Break,
+    Continue,
+}
+
+/// An event in a queue, or raised.
+type Event = (String, Option<PValue>);
+
+struct Instance {
+    machine: String,
+    state: String,
+    fields: HashMap<String, PValue>,
+    queue: VecDeque<Event>,
+    /// The start state's entry payload until the machine first runs.
+    init: Option<Option<PValue>>,
+    halted: bool,
+    /// `halt` arrived in a `receive` without a case for it: the machine
+    /// halts once the current handler finishes.
+    halt_pending: bool,
+    /// The events a `receive` of this machine is blocked on.
+    awaiting: Option<Vec<String>>,
+    is_spec: bool,
+    /// Scheduling steps spent in hot states since the last cold state.
+    temperature: usize,
+}
+
+/// Variables of the function or handler being executed.
+struct Frame {
+    id: usize,
+    locals: HashMap<String, PValue>,
+    /// Machine fields are in scope (not inside global functions).
+    fields: bool,
+}
+
+/// How a run makes its choices and how far it goes.
+pub struct RunOptions {
+    pub max_steps: usize,
+    pub chooser: Chooser,
+    /// Let other machines run at the scheduling points inside a handler
+    /// (each `send` and `new`), as upstream P does. Off, every handler runs
+    /// to completion before another machine takes a step.
+    pub preemptive: bool,
+    /// Source files, numbered as `Span::file` numbers them, for locations in
+    /// assertion messages. Empty when the sources are not known.
+    pub files: Arc<[SourceFile]>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            max_steps: DEFAULT_MAX_STEPS,
+            chooser: Chooser::random(None),
+            preemptive: false,
+            files: Arc::new([]),
+        }
+    }
+}
+
 pub struct Runtime {
-    /// All machine declarations from the program.
-    machines: HashMap<String, MachineDecl>,
-    /// All event declarations.
-    events: HashMap<String, Option<PType>>,
-    /// All enum declarations.
-    enums: HashMap<String, Vec<String>>,
-    /// Enum element -> enum type name.
-    enum_elements: HashMap<String, String>,
-    /// Enum element -> declared integer value (for numbered enums).
-    enum_values: HashMap<String, i64>,
-    /// Type definitions.
-    typedefs: HashMap<String, PType>,
-    /// Global functions (not in any machine).
-    global_funs: HashMap<String, FunDecl>,
-    /// Global parameter values.
-    global_params: HashMap<String, PValue>,
-    /// Interface name -> implementing machine name.
-    interface_to_machine: HashMap<String, String>,
-    /// Named module expressions.
-    named_modules: HashMap<String, ModExpr>,
-    /// Log of explicit announce events when no specs existed (for replay).
-    event_log: Vec<(String, Option<PValue>)>,
-    /// Number of spec instances at time of event logging.
-    specs_exist: bool,
-    /// Set of (spec_id, event_name) already delivered via replay.
-    /// Used to prevent duplicate delivery in the dequeue-announce path.
-    delivered_to_specs: HashSet<(usize, String)>,
-    /// Counter for consecutive atomic transitions (raise/goto chains).
-    /// Reset when returning to the scheduling loop.
-    atomic_steps: usize,
-    /// Last state visited in atomic chain, for self-loop detection.
-    last_atomic_state: Option<(usize, String)>,
-    /// How many times the same (machine, state) pair repeated in a row.
-    same_state_count: usize,
-    /// Structured execution trace for counterexample reporting.
-    pub tracer: super::trace::Tracer,
-    /// Recorded scheduling choices (for saving to .prun).
-    schedule_log: Vec<usize>,
-    /// Recorded nondeterministic choices.
-    nondet_log: Vec<bool>,
-    /// Replay schedule (if set, overrides random/DFS choices).
-    replay_schedule: Option<super::trace::Schedule>,
-    /// Replay position counters.
-    replay_sched_pos: usize,
-    replay_nondet_pos: usize,
-    /// Machine instances.
-    instances: Vec<MachineInstance>,
-    /// RNG for nondeterministic choices.
-    rng: rand::rngs::ThreadRng,
-    /// Step counter.
+    index: Arc<ProgramIndex>,
+    test: Option<TestCase>,
+    globals: HashMap<String, PValue>,
+    instances: Vec<Instance>,
+    /// Machines (and monitors) whose handlers are on the call stack, innermost
+    /// last. They cannot be scheduled until their handlers finish.
+    running: Vec<usize>,
+    chooser: Chooser,
+    choices: Vec<Choice>,
+    fair: bool,
+    preemptive: bool,
     steps: usize,
-    /// Max steps per iteration.
     max_steps: usize,
-    /// Liveness temperature threshold: if a spec monitor stays in a hot
-    /// state for this many scheduling steps without visiting a cold state,
-    /// a liveness violation is reported. Mirrors PChecker's temperature system.
-    liveness_temperature_threshold: usize,
-    /// Counter for fair nondeterministic choices ($$).
-    /// Alternates to ensure both branches are explored.
-    fair_nondet_counter: usize,
-    /// Name of the main machine (for entry handler bootstrapping).
-    main_machine_name: Option<String>,
-    /// Bias for unfair nondeterministic choices ($).
-    /// None = random, Some(true) = always true, Some(false) = always false.
-    nondet_bias: Option<bool>,
-    /// Scheduling mode.
-    scheduling_mode: SchedulingMode,
-    /// DFS scheduler (only used in DFS mode, shared across iterations).
-    dfs_scheduler: Option<DfsScheduler>,
-    /// When true, sends yield to the target machine, allowing it to process
-    /// the event before the sender continues. This simulates the C# P runtime's
-    /// scheduling points during send statements.
-    send_yields: bool,
-    /// Guard against recursive send_yields (prevent infinite mutual stepping).
-    in_send_yield: bool,
-    /// Tracks whether we're inside an exit handler (for send_yields scoping).
-    in_exit_handler: bool,
+    /// Raised events and transitions since the last scheduling step.
+    chain: usize,
+    /// Whether the run stopped at the step limit or an abort.
+    cut_short: bool,
+    files: Arc<[SourceFile]>,
+    pub tracer: Tracer,
 }
 
 impl Runtime {
+    /// A random run of the program's default test: machine `Main` with every
+    /// spec monitor attached.
     pub fn new(programs: &[Program]) -> Self {
+        let index = Arc::new(ProgramIndex::new(programs));
+        let test = TestCase::default_for(&index);
+        Self::build(index, test, RunOptions::default())
+    }
+
+    /// A run of `test` with the given options.
+    pub fn with_test(index: Arc<ProgramIndex>, test: TestCase, options: RunOptions) -> Self {
+        Self::build(index, Some(test), options)
+    }
+
+    fn build(index: Arc<ProgramIndex>, test: Option<TestCase>, options: RunOptions) -> Self {
         let mut rt = Runtime {
-            machines: HashMap::new(),
-            events: HashMap::new(),
-            enums: HashMap::new(),
-            enum_elements: HashMap::new(),
-            enum_values: HashMap::new(),
-            typedefs: HashMap::new(),
-            global_funs: HashMap::new(),
-            global_params: HashMap::new(),
-            interface_to_machine: HashMap::new(),
-            named_modules: HashMap::new(),
-            event_log: Vec::new(),
-            specs_exist: false,
-            delivered_to_specs: HashSet::new(),
-            atomic_steps: 0,
-            last_atomic_state: None,
-            same_state_count: 0,
-            tracer: super::trace::Tracer::new(),
-            schedule_log: Vec::new(),
-            nondet_log: Vec::new(),
-            replay_schedule: None,
-            replay_sched_pos: 0,
-            replay_nondet_pos: 0,
+            globals: HashMap::new(),
             instances: Vec::new(),
-            rng: rand::rng(),
+            running: Vec::new(),
+            fair: options.chooser.is_fair(),
+            chooser: options.chooser,
+            choices: Vec::new(),
+            preemptive: options.preemptive,
             steps: 0,
-            max_steps: 3000,
-            liveness_temperature_threshold: 100,
-            fair_nondet_counter: 0,
-            nondet_bias: None,
-            scheduling_mode: SchedulingMode::Random { bias: None },
-            dfs_scheduler: None,
-            main_machine_name: None,
-            send_yields: false,
-            in_send_yield: false,
-            in_exit_handler: false,
+            max_steps: options.max_steps,
+            chain: 0,
+            cut_short: false,
+            files: options.files,
+            tracer: Tracer::new(),
+            index,
+            test,
         };
-
-        // Register all declarations
-        for prog in programs {
-            for decl in &prog.decls {
-                match decl {
-                    TopDecl::EventDecl(e) => {
-                        rt.events.insert(e.name.clone(), e.payload.clone());
-                    }
-                    TopDecl::EnumTypeDef(e) => {
-                        let elems: Vec<String> =
-                            e.elements.iter().map(|el| el.name.clone()).collect();
-                        for (i, el) in e.elements.iter().enumerate() {
-                            rt.enum_elements.insert(el.name.clone(), e.name.clone());
-                            // Store declared value if present, otherwise use index
-                            let val = el.value.unwrap_or(i as i64);
-                            rt.enum_values.insert(el.name.clone(), val);
-                        }
-                        rt.enums.insert(e.name.clone(), elems);
-                    }
-                    TopDecl::TypeDef(td) => {
-                        if let Some(ty) = &td.ty {
-                            rt.typedefs.insert(td.name.clone(), ty.clone());
-                        }
-                    }
-                    TopDecl::MachineDecl(m) | TopDecl::SpecMachineDecl(m) => {
-                        rt.machines.insert(m.name.clone(), m.clone());
-                    }
-                    TopDecl::FunDecl(f) => {
-                        rt.global_funs.insert(f.name.clone(), f.clone());
-                    }
-                    TopDecl::ModuleDecl(m) => {
-                        rt.named_modules.insert(m.name.clone(), m.expr.clone());
-                    }
-                    TopDecl::ImplementationDecl(_impl_decl) => {
-                        // Extract interface-to-machine bindings (deferred to second pass)
-                    }
-                    TopDecl::TestDecl(test_decl) => {
-                        // Set global param values from test parametric ranges
-                        if let Some(params) = &test_decl.params {
-                            for param in params {
-                                if let Some(&val) = param.values.first() {
-                                    rt.global_params
-                                        .insert(param.name.clone(), PValue::Int(val));
-                                }
-                            }
-                        }
-                    }
-                    TopDecl::GlobalParamDecl(gp) => {
-                        // Register global params with default values
-                        for name in &gp.names {
-                            rt.global_params
-                                .entry(name.clone())
-                                .or_insert(PValue::Int(0));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        for (name, ty) in &rt.index.global_params {
+            let assigned = rt
+                .test
+                .as_ref()
+                .and_then(|t| t.params.iter().find(|(p, _)| p == name))
+                .map(|(_, v)| v.clone());
+            let value = assigned.unwrap_or_else(|| rt.default_value(ty));
+            rt.globals.insert(name.clone(), value);
         }
-
-        // Second pass: extract interface-to-machine bindings
-        // (needs named_modules to be populated first)
-        let modules = rt.named_modules.clone();
-        for prog in programs {
-            for decl in &prog.decls {
-                match decl {
-                    TopDecl::ImplementationDecl(impl_decl) => {
-                        Self::extract_bindings_with_modules(
-                            &impl_decl.module_expr,
-                            &mut rt.interface_to_machine,
-                            &modules,
-                        );
-                    }
-                    TopDecl::TestDecl(test_decl) => {
-                        Self::extract_bindings_with_modules(
-                            &test_decl.module_expr,
-                            &mut rt.interface_to_machine,
-                            &modules,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         rt
     }
 
-    /// Set the bias for unfair nondeterministic choices ($).
-    pub fn set_nondet_bias(&mut self, bias: Option<bool>) {
-        self.nondet_bias = bias;
-    }
-
-    /// Enable send-yields mode. When true, after each send statement,
-    /// the target machine is stepped to process the event immediately.
-    /// This simulates the C# P runtime's scheduling points during sends.
-    pub fn set_send_yields(&mut self, yields: bool) {
-        self.send_yields = yields;
-    }
-
-    /// Enable DFS scheduling mode with a shared scheduler.
-    pub fn set_dfs_scheduler(&mut self, scheduler: DfsScheduler) {
-        self.dfs_scheduler = Some(scheduler);
-        self.scheduling_mode = SchedulingMode::Dfs;
-    }
-
-    /// Take the DFS scheduler out (to preserve state across iterations).
-    pub fn take_dfs_scheduler(&mut self) -> Option<DfsScheduler> {
-        self.dfs_scheduler.take()
-    }
-
-    /// Reset runtime state for a new iteration (keeps declarations, clears instances).
-    pub fn reset(&mut self) {
-        self.instances.clear();
-        self.steps = 0;
-        self.fair_nondet_counter = 0;
-        self.main_machine_name = None;
-    }
-
-    /// Run the model checker. Returns Ok if no violations found, Err with description if found.
-    pub fn run(&mut self) -> Result<(), CheckError> {
-        // Find the main machine (look for test/implementation decl, or machine named "Main")
-        let main_machine = self.find_main_machine().ok_or_else(|| CheckError {
-            message: "no main machine found".to_string(),
-        })?;
-
-        // Store main machine name for bootstrapping
-        self.main_machine_name = Some(main_machine.clone());
-
-        // Create the main machine instance
-        self.create_machine(&main_machine, None)?;
-
-        // Create spec machines (monitors) after main
-        let spec_names: Vec<String> = self
-            .machines
-            .iter()
-            .filter(|(_, m)| m.is_spec)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in &spec_names {
-            self.create_machine(name, None)?;
+    /// Replay `schedule` instead of making new choices.
+    pub fn set_schedule(&mut self, schedule: Schedule) {
+        if let Some(max_steps) = schedule.max_steps {
+            self.max_steps = max_steps;
         }
-        self.specs_exist = true;
-
-        // Replay explicit announce events that had 0 spec recipients.
-        // Only replay if no non-spec machines were created during Main's entry
-        // (simple programs). Complex programs with sub-machines get events via
-        // the dequeue-announce path during scheduling.
-        let non_spec_count = self.instances.iter().filter(|i| !i.is_spec).count();
-        if !self.event_log.is_empty() && non_spec_count <= 1 {
-            let replay = std::mem::take(&mut self.event_log);
-            for (event_name, payload) in &replay {
-                for sid in 0..self.instances.len() {
-                    if !self.instances[sid].is_spec || self.instances[sid].halted {
-                        continue;
-                    }
-                    let mn = self.instances[sid].machine_name.clone();
-                    if let Some(m) = self.machines.get(&mn)
-                        && let Some(obs) = &m.observes
-                        && obs.contains(event_name)
-                    {
-                        self.delivered_to_specs.insert((sid, event_name.clone()));
-                        self.instances[sid]
-                            .event_queue
-                            .push_back((event_name.clone(), payload.clone()));
-                        self.step_machine(sid)?;
-                    }
-                }
-            }
-        }
-        self.event_log.clear();
-
-        // Run the scheduling loop
-        loop {
-            if self.steps >= self.max_steps {
-                break;
-            }
-
-            // Find machines with events to process
-            let enabled: Vec<usize> = self
-                .instances
-                .iter()
-                .enumerate()
-                .filter(|(_, inst)| {
-                    if inst.halted || inst.is_spec {
-                        return false;
-                    }
-                    if !inst.event_queue.is_empty() {
-                        return true;
-                    }
-                    // Also enable machines with null handler in current state
-                    if let Some(machine) = self.machines.get(&inst.machine_name)
-                        && let Some(state) = machine
-                            .body
-                            .states
-                            .iter()
-                            .find(|s| s.name == inst.current_state)
-                    {
-                        return state.items.iter().any(|item| match item {
-                            StateBodyItem::OnEventDoAction(on) => {
-                                on.events.contains(&"null".to_string())
-                            }
-                            StateBodyItem::OnEventGotoState(on) => {
-                                on.events.contains(&"null".to_string())
-                            }
-                            _ => false,
-                        });
-                    }
-                    false
-                })
-                .map(|(i, _)| i)
-                .collect();
-
-            trace!(
-                "scheduling loop step={}: enabled={:?}, queues={:?}",
-                self.steps,
-                enabled
-                    .iter()
-                    .map(|&i| format!(
-                        "{}[{}]q={}",
-                        self.instances[i].machine_name,
-                        i,
-                        self.instances[i].event_queue.len()
-                    ))
-                    .collect::<Vec<_>>(),
-                self.instances
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, inst)| !inst.event_queue.is_empty())
-                    .map(|(i, inst)| format!(
-                        "{}[{}]={}",
-                        inst.machine_name,
-                        i,
-                        inst.event_queue.len()
-                    ))
-                    .collect::<Vec<_>>()
-            );
-
-            if enabled.is_empty() {
-                // Check for deadlock: any non-halted machine with non-empty queue
-                let blocked: Vec<usize> = self
-                    .instances
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, inst)| !inst.halted && !inst.event_queue.is_empty())
-                    .map(|(i, _)| i)
-                    .collect();
-                if !blocked.is_empty() {
-                    return Err(CheckError {
-                        message: format!("deadlock detected: {} machines blocked", blocked.len()),
-                    });
-                }
-                break; // All quiescent
-            }
-
-            // Pick the next machine to schedule
-            let idx = if let Some(ref sched) = self.replay_schedule {
-                // Replay mode: use recorded choice
-                let pos = self.replay_sched_pos;
-                self.replay_sched_pos += 1;
-                if pos < sched.scheduling_choices.len() {
-                    let choice = sched.scheduling_choices[pos];
-                    // Map recorded machine index to enabled list
-                    if enabled.contains(&choice) {
-                        choice
-                    } else {
-                        enabled[0]
-                    }
-                } else {
-                    enabled[0]
-                }
-            } else {
-                match &mut self.dfs_scheduler {
-                    Some(dfs) => match dfs.get_next_operation(&enabled) {
-                        Some(id) => id,
-                        None => break,
-                    },
-                    None => {
-                        if enabled.len() == 1 {
-                            enabled[0]
-                        } else {
-                            enabled[self.rng.random_range(0..enabled.len())]
-                        }
-                    }
-                }
-            };
-            // Record this scheduling choice
-            self.schedule_log.push(idx);
-
-            self.atomic_steps = 0;
-            self.same_state_count = 0;
-            self.last_atomic_state = None;
-            let steps_before = self.steps;
-            self.step_machine(idx)?;
-            let steps_consumed = self.steps - steps_before;
-            // If a single step_machine call consumed most of the step budget,
-            // it's likely an infinite atomic loop
-            if steps_consumed > self.max_steps * 2 / 3 {
-                return Err(CheckError {
-                    message: format!(
-                        "liveness violation: infinite atomic loop (machine consumed {} steps in single scheduling step)",
-                        steps_consumed
-                    ),
-                });
-            }
-            self.steps += 1;
-
-            // Check liveness temperature after each scheduling step
-            self.check_liveness_temperature()?;
-        }
-
-        // End-of-run: the temperature-based system handles liveness checking
-        // continuously during execution. No additional check needed here.
-        // The temperature threshold prevents false positives on programs
-        // that cycle through hot states but always eventually reach cold states.
-        // End-of-run liveness check: if system is quiescent (all machines idle)
-        // and a spec monitor is in a hot state, that means the system terminated
-        // without satisfying the liveness property.
-        // Only check if the system genuinely terminated (not just hit step limit
-        // while cycling — that case is handled by the temperature check above).
-        let all_idle = self
-            .instances
-            .iter()
-            .filter(|inst| !inst.is_spec)
-            .all(|inst| inst.halted || inst.event_queue.is_empty());
-        let has_null_handlers = self.instances.iter().any(|inst| {
-            if inst.is_spec || inst.halted { return false; }
-            self.machines.get(&inst.machine_name).is_some_and(|m| {
-                m.body.states.iter().any(|s| s.name == inst.current_state && s.items.iter().any(|item| {
-                    matches!(item, StateBodyItem::OnEventDoAction(on) if on.events.contains(&"null".to_string()))
-                    || matches!(item, StateBodyItem::OnEventGotoState(on) if on.events.contains(&"null".to_string()))
-                }))
-            })
-        });
-        if all_idle && !has_null_handlers {
-            for inst in &self.instances {
-                if inst.is_spec && !inst.halted {
-                    let machine = self.machines.get(&inst.machine_name).unwrap();
-                    for state in &machine.body.states {
-                        if state.name == inst.current_state
-                            && state.temperature == Some(Temperature::Hot)
-                        {
-                            return Err(CheckError {
-                                message: format!(
-                                    "liveness violation: spec '{}' stuck in hot state '{}'",
-                                    inst.machine_name, inst.current_state
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        self.preemptive = schedule.preemptive;
+        self.fair = schedule.fair;
+        self.chooser = Chooser::Replay(Replay::new(schedule.choices));
     }
 
-    /// Extract interface-to-machine bindings from module expressions, resolving named modules.
-    fn extract_bindings_with_modules(
-        expr: &ModExpr,
-        map: &mut HashMap<String, String>,
-        modules: &HashMap<String, ModExpr>,
-    ) {
-        match expr {
-            ModExpr::Primitive(binds) => {
-                for bind in binds {
-                    if let Some(iface) = &bind.interface {
-                        map.insert(iface.clone(), bind.machine.clone());
-                    }
-                }
-            }
-            ModExpr::Paren(inner)
-            | ModExpr::HideEvents(_, inner)
-            | ModExpr::HideInterfaces(_, inner)
-            | ModExpr::AssertMod(_, inner)
-            | ModExpr::Rename(_, _, inner)
-            | ModExpr::MainMachine(_, inner) => {
-                Self::extract_bindings_with_modules(inner, map, modules);
-            }
-            ModExpr::Compose(exprs) | ModExpr::Union(exprs) => {
-                for e in exprs {
-                    Self::extract_bindings_with_modules(e, map, modules);
-                }
-            }
-            ModExpr::Named(name) => {
-                // Look up named module and extract its bindings
-                if let Some(mod_expr) = modules.get(name) {
-                    Self::extract_bindings_with_modules(mod_expr, map, modules);
-                }
-            }
+    /// The choices this run made, to save and replay.
+    pub fn get_schedule(&self) -> Schedule {
+        Schedule {
+            test: self.test.as_ref().map(|t| t.name.clone()),
+            max_steps: Some(self.max_steps),
+            preemptive: self.preemptive,
+            fair: self.fair,
+            choices: self.choices.clone(),
         }
     }
 
-    fn is_deferred(&self, id: usize, event_name: &str) -> bool {
-        let machine_name = &self.instances[id].machine_name;
-        let current_state = &self.instances[id].current_state;
-        if let Some(machine) = self.machines.get(machine_name)
-            && let Some(state) = machine
-                .body
-                .states
-                .iter()
-                .find(|s| &s.name == current_state)
-        {
-            for item in &state.items {
-                if let StateBodyItem::Defer(events, _) = item
-                    && events.contains(&event_name.to_string())
-                {
-                    return true;
-                }
-            }
-        }
-        false
+    /// Whether a replayed run asked for choices its schedule does not match.
+    pub fn replay_diverged(&self) -> bool {
+        matches!(&self.chooser, Chooser::Replay(r) if r.diverged)
     }
 
-    fn all_events_deferred(&self, id: usize) -> bool {
-        let queue = &self.instances[id].event_queue;
-        if queue.is_empty() {
-            return false;
-        }
-        queue.iter().all(|(ev, _)| self.is_deferred(id, ev))
+    /// Whether the run stopped before the program finished (step limit).
+    pub fn was_cut_short(&self) -> bool {
+        self.cut_short
     }
 
-    fn has_null_handler(&self, id: usize) -> bool {
-        let machine_name = &self.instances[id].machine_name;
-        let current_state = &self.instances[id].current_state;
-        if let Some(machine) = self.machines.get(machine_name)
-            && let Some(state) = machine
-                .body
-                .states
-                .iter()
-                .find(|s| &s.name == current_state)
-        {
-            return state.items.iter().any(|item| match item {
-                StateBodyItem::OnEventDoAction(on) => on.events.contains(&"null".to_string()),
-                StateBodyItem::OnEventGotoState(on) => on.events.contains(&"null".to_string()),
-                _ => false,
-            });
-        }
-        false
+    /// The chooser, to carry the state of a systematic strategy into the
+    /// next run.
+    pub fn into_chooser(self) -> Chooser {
+        self.chooser
     }
 
-    /// Get the execution trace as formatted strings.
     pub fn get_trace(&self) -> Vec<String> {
         self.tracer.to_strings()
     }
 
-    /// Get the recorded schedule for saving/replay.
-    pub fn get_schedule(&self) -> super::trace::Schedule {
-        super::trace::Schedule {
-            scheduling_choices: self.schedule_log.clone(),
-            nondet_choices: self.nondet_log.clone(),
-        }
-    }
-
-    /// Set a replay schedule. When set, scheduling and nondet decisions
-    /// follow the recorded choices instead of random/DFS.
-    pub fn set_schedule(&mut self, schedule: super::trace::Schedule) {
-        self.replay_schedule = Some(schedule);
-        self.replay_sched_pos = 0;
-        self.replay_nondet_pos = 0;
-    }
-
-    fn find_main_machine(&self) -> Option<String> {
-        // First check if there's a machine called "Main"
-        if self.machines.contains_key("Main") {
-            return Some("Main".to_string());
-        }
-        // Otherwise pick the first non-spec machine
-        self.machines
-            .iter()
-            .find(|(_, m)| !m.is_spec)
-            .map(|(name, _)| name.clone())
-    }
-
-    fn create_machine(&mut self, name: &str, payload: Option<PValue>) -> Result<usize, CheckError> {
-        // Resolve interface names to implementing machines
-        let resolved_name = if self.machines.contains_key(name) {
-            name.to_string()
-        } else if let Some(impl_name) = self.interface_to_machine.get(name) {
-            debug!("resolved interface '{}' -> machine '{}'", name, impl_name);
-            impl_name.clone()
-        } else {
-            name.to_string()
-        };
-        let machine = self
-            .machines
-            .get(&resolved_name)
-            .ok_or_else(|| CheckError {
-                message: format!("unknown machine '{name}'"),
-            })?
-            .clone();
-
-        let start_state = machine
-            .body
-            .states
-            .iter()
-            .find(|s| s.is_start)
-            .ok_or_else(|| CheckError {
-                message: format!("machine '{name}' has no start state"),
-            })?
-            .name
-            .clone();
-        let new_id = self.instances.len();
-        debug!(
-            "create_machine '{}' id={} start_state={}",
-            resolved_name, new_id, start_state
-        );
-        self.tracer.record(
-            super::trace::TraceKind::CreateMachine,
-            &resolved_name,
-            new_id,
-            &start_state,
-            format!(
-                "new {}({})",
-                resolved_name,
-                if payload.is_some() { "..." } else { "" }
-            ),
-        );
-
-        // Initialize fields with defaults
-        let mut fields = HashMap::new();
-        for var in &machine.body.vars {
-            let default = self.default_value_for_type(&var.ty);
-            for vname in &var.names {
-                fields.insert(vname.clone(), default.clone());
-            }
-        }
-
-        let id = self.instances.len();
-        self.instances.push(MachineInstance {
-            machine_name: resolved_name.clone(),
-            current_state: start_state.clone(),
-            fields,
-            event_queue: VecDeque::new(),
-            halted: false,
-            is_spec: machine.is_spec,
-            liveness_temperature: 0,
-        });
-
-        // Queue the init event — entry handler will run when the scheduler steps this machine.
-        // For spec monitors, run entry immediately (monitors are synchronous).
-        // Spec monitors and main machine run entry immediately.
-        // Other machines run entry via __init__ from scheduler.
-        let is_main = self.main_machine_name.as_deref() == Some(name);
-        if machine.is_spec || is_main {
-            let state = machine
-                .body
-                .states
-                .iter()
-                .find(|s| s.name == start_state)
-                .unwrap()
-                .clone();
-            self.run_entry_handler(id, &state, payload)?;
-        } else {
-            // Queue a special init event so the scheduler runs the entry handler later
-            self.instances[id]
-                .event_queue
-                .push_back(("__init__".to_string(), payload));
-        }
-
-        Ok(id)
-    }
-
-    fn step_machine(&mut self, id: usize) -> Result<(), CheckError> {
-        if self.instances[id].halted {
-            return Ok(());
-        }
-
-        // Dequeue an event, or synthesize null event if queue is empty
-        // (or all events are deferred) and null handler exists
-        let event = self.instances[id].event_queue.pop_front();
-        let (event_name, payload) = match event {
-            Some((ref ev, _)) if self.is_deferred(id, ev) => {
-                // Event is deferred — put it back and check for null handler
-                let _ep = self.instances[id].event_queue.pop_front();
-                // Actually we already popped it. Put back the original.
-                // Re-insert at back
-                let (ev_name, ev_payload) = event.unwrap();
-                self.instances[id]
-                    .event_queue
-                    .push_back((ev_name, ev_payload));
-                // Check if ALL events in queue are deferred
-                let all_deferred = self.all_events_deferred(id);
-                if all_deferred {
-                    // Synthesize null event
-                    let has_null = self.has_null_handler(id);
-                    if has_null {
-                        ("null".to_string(), None)
-                    } else {
-                        return Ok(()); // All deferred, no null handler — stuck
-                    }
-                } else {
-                    // Some non-deferred event exists, skip the deferred one and try again
-                    return self.step_machine(id);
-                }
-            }
-            Some(ep) => ep,
-            None => {
-                // Check for null handler
-                let machine_name = self.instances[id].machine_name.clone();
-                let current_state = self.instances[id].current_state.clone();
-                if let Some(machine) = self.machines.get(&machine_name) {
-                    if let Some(state) =
-                        machine.body.states.iter().find(|s| s.name == current_state)
-                    {
-                        let has_null = state.items.iter().any(|item| match item {
-                            StateBodyItem::OnEventDoAction(on) => {
-                                on.events.contains(&"null".to_string())
-                            }
-                            StateBodyItem::OnEventGotoState(on) => {
-                                on.events.contains(&"null".to_string())
-                            }
-                            _ => false,
-                        });
-                        if has_null {
-                            ("null".to_string(), None)
-                        } else {
-                            return Ok(());
-                        }
-                    } else {
-                        return Ok(());
-                    }
-                } else {
-                    return Ok(());
-                }
-            }
-        };
-
-        // Handle init event — run start state entry handler
-        if event_name == "__init__" {
-            let machine_name = self.instances[id].machine_name.clone();
-            let current_state = self.instances[id].current_state.clone();
-            let machine = self.machines.get(&machine_name).unwrap().clone();
-            let state = machine
-                .body
-                .states
-                .iter()
-                .find(|s| s.name == current_state)
-                .unwrap()
-                .clone();
-            self.run_entry_handler(id, &state, payload)?;
-            return Ok(());
-        }
-
-        // Handle halt event — check for handler first
-        if event_name == "halt" {
-            // Check if current state has a handler for halt
-            let machine_name_h = self.instances[id].machine_name.clone();
-            let current_state_h = self.instances[id].current_state.clone();
-            let machine_h = self.machines.get(&machine_name_h).unwrap().clone();
-            let state_h = machine_h
-                .body
-                .states
-                .iter()
-                .find(|s| s.name == current_state_h);
-            let has_handler = state_h.is_some_and(|s| {
-                s.items.iter().any(|item| match item {
-                    StateBodyItem::OnEventDoAction(on) => on.events.contains(&"halt".to_string()),
-                    StateBodyItem::OnEventGotoState(on) => on.events.contains(&"halt".to_string()),
-                    _ => false,
-                })
+    /// Run the test case. `Err` describes the bug found.
+    pub fn run(&mut self) -> Result<(), CheckError> {
+        let Some(test) = self.test.clone() else {
+            return Err(CheckError {
+                message: "nothing to check: the program has no machine named 'Main'".to_string(),
             });
-            if !has_handler {
-                self.instances[id].halted = true;
-                return Ok(());
+        };
+        match self.run_test(&test) {
+            Ok(()) => Ok(()),
+            Err(Interrupt::Abort) => {
+                self.cut_short = true;
+                Ok(())
             }
-            // Fall through to normal event processing
-        }
-
-        let machine_name = self.instances[id].machine_name.clone();
-        let current_state = self.instances[id].current_state.clone();
-        let machine = self.machines.get(&machine_name).unwrap().clone();
-
-        let state = machine
-            .body
-            .states
-            .iter()
-            .find(|s| s.name == current_state)
-            .unwrap()
-            .clone();
-
-        // Announce event to spec monitors (they observe all event processing)
-        if !self.instances[id].is_spec {
-            self.announce_event(&event_name, &payload)?;
-        }
-
-        // Find handler for this event
-        for item in &state.items {
-            match item {
-                StateBodyItem::Ignore(events, _) if events.contains(&event_name) => {
-                    return Ok(()); // Drop event
-                }
-                StateBodyItem::Defer(events, _) if events.contains(&event_name) => {
-                    // Re-enqueue at the back
-                    self.instances[id]
-                        .event_queue
-                        .push_back((event_name, payload));
-                    return Ok(());
-                }
-                StateBodyItem::OnEventDoAction(on) if on.events.contains(&event_name) => {
-                    let outcome = self.run_event_handler(id, &machine, on, payload)?;
-                    return self.handle_outcome(id, outcome);
-                }
-                StateBodyItem::OnEventGotoState(on) if on.events.contains(&event_name) => {
-                    // Run the with-handler if any, then transition
-                    // Event payload is forwarded to the target state's entry handler
-                    let transition_payload = payload.clone();
-                    if let Some(handler) = &on.with_anon_handler {
-                        let mut env = self.make_env(id);
-                        if let Some(param) = &handler.param {
-                            env.insert(param.name.clone(), payload.unwrap_or(PValue::Null));
-                        }
-                        let outcome = self.exec_body(id, &machine, &handler.body, &mut env)?;
-                        match outcome {
-                            HandlerOutcome::Normal | HandlerOutcome::Return(None) => {}
-                            other => return self.handle_outcome(id, other),
-                        }
-                    } else if let Some(fn_name) = &on.with_fun_name {
-                        let args = if let Some(p) = payload {
-                            vec![p]
-                        } else {
-                            Vec::new()
-                        };
-                        self.call_function(id, &machine, fn_name, &args)?;
+            Err(Interrupt::Bug(kind, message)) => {
+                let (machine, id, state) = match self.running.last() {
+                    Some(&id) => {
+                        let inst = &self.instances[id];
+                        (inst.machine.clone(), id, inst.state.clone())
                     }
-                    self.transition_to_state(id, &on.target, transition_payload)?;
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-
-        // No handler found — check for null handler (default)
-        for item in &state.items {
-            if let StateBodyItem::OnEventDoAction(on) = item
-                && on.events.contains(&"null".to_string())
-            {
-                let outcome = self.run_event_handler(id, &machine, on, payload)?;
-                return self.handle_outcome(id, outcome);
-            }
-        }
-
-        // Unhandled event in current state
-        debug!(
-            "unhandled event '{}' in machine {}[{}] state={}",
-            event_name, machine_name, id, current_state
-        );
-        // Spec monitors silently drop unhandled events (they're passive observers)
-        if self.instances[id].is_spec {
-            return Ok(());
-        }
-        // For regular machines, unhandled events cause a runtime error
-        self.tracer.record(
-            super::trace::TraceKind::UnhandledEvent,
-            &machine_name,
-            id,
-            &current_state,
-            format!("unhandled event '{}'", event_name),
-        );
-        Err(CheckError {
-            message: format!(
-                "unhandled event '{}' in state '{}' of machine '{}'",
-                event_name, current_state, machine_name
-            ),
-        })
-    }
-
-    fn run_entry_handler(
-        &mut self,
-        id: usize,
-        state: &StateDecl,
-        payload: Option<PValue>,
-    ) -> Result<(), CheckError> {
-        let machine_name = self.instances[id].machine_name.clone();
-        let machine = self.machines.get(&machine_name).unwrap().clone();
-
-        for item in &state.items {
-            if let StateBodyItem::Entry(ee) = item {
-                if let Some(handler) = &ee.anon_handler {
-                    let mut env = self.make_env(id);
-                    if let Some(param) = &handler.param {
-                        env.insert(param.name.clone(), payload.clone().unwrap_or(PValue::Null));
-                    }
-                    let outcome = self.exec_body(id, &machine, &handler.body, &mut env)?;
-                    match outcome {
-                        HandlerOutcome::Normal
-                        | HandlerOutcome::Return(None)
-                        | HandlerOutcome::Break
-                        | HandlerOutcome::Continue => {}
-                        HandlerOutcome::Raised(event, payload) => {
-                            self.handle_outcome(id, HandlerOutcome::Raised(event, payload))?;
-                        }
-                        HandlerOutcome::GotoState(target, payload) => {
-                            self.transition_to_state(id, &target, payload)?;
-                        }
-                        HandlerOutcome::Halted => {
-                            self.instances[id].halted = true;
-                        }
-                        HandlerOutcome::Return(Some(_)) => {}
-                    }
-                } else if let Some(fn_name) = &ee.fun_name {
-                    let args = if let Some(p) = payload.clone() {
-                        vec![p]
-                    } else {
-                        Vec::new()
-                    };
-                    self.call_function(id, &machine, fn_name, &args)?;
-                }
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    fn run_exit_handler(&mut self, id: usize) -> Result<(), CheckError> {
-        let machine_name = self.instances[id].machine_name.clone();
-        let current_state = self.instances[id].current_state.clone();
-        let machine = self.machines.get(&machine_name).unwrap().clone();
-
-        let state = machine
-            .body
-            .states
-            .iter()
-            .find(|s| s.name == current_state)
-            .unwrap()
-            .clone();
-
-        for item in &state.items {
-            if let StateBodyItem::Exit(ee) = item {
-                self.in_exit_handler = true;
-                let result = if let Some(handler) = &ee.anon_handler {
-                    let mut env = self.make_env(id);
-                    self.exec_body(id, &machine, &handler.body, &mut env)
-                } else if let Some(fn_name) = &ee.fun_name {
-                    self.call_function(id, &machine, fn_name, &[])
-                } else {
-                    Ok(HandlerOutcome::Normal)
+                    None => (String::new(), 0, String::new()),
                 };
-                self.in_exit_handler = false;
-                result?;
-                return Ok(());
+                self.tracer.record(kind, &machine, id, &state, &message);
+                Err(CheckError { message })
+            }
+            Err(Interrupt::Raise(event, _)) => Err(CheckError {
+                message: format!("event '{event}' raised outside of a handler"),
+            }),
+            Err(Interrupt::Goto(state, _)) => Err(CheckError {
+                message: format!("goto '{state}' outside of a handler"),
+            }),
+        }
+    }
+
+    fn run_test(&mut self, test: &TestCase) -> Exec<()> {
+        // Monitors exist before any machine runs, so they observe every event.
+        for monitor in &test.monitors {
+            let id = self.create_instance(monitor, true, None)?;
+            self.in_handler(id, |rt| rt.start(id))?;
+        }
+        self.create_instance(&test.main, false, None)?;
+
+        loop {
+            let enabled = self.enabled_machines();
+            if enabled.is_empty() {
+                break;
+            }
+            let id = self.choose_machine(&enabled);
+            self.count_step()?;
+            self.in_handler(id, |rt| rt.step_machine(id))?;
+        }
+
+        // The program terminated: monitors must not wait for anything.
+        for inst in &self.instances {
+            if inst.is_spec && self.temperature_of(inst) == Some(Temperature::Hot) {
+                return Err(Interrupt::Bug(
+                    TraceKind::LivenessViolation,
+                    format!(
+                        "liveness violation: monitor '{}' is in hot state '{}' at the end of the run",
+                        inst.machine, inst.state
+                    ),
+                ));
             }
         }
         Ok(())
     }
 
-    fn transition_to_state(
-        &mut self,
-        id: usize,
-        target: &str,
-        payload: Option<PValue>,
-    ) -> Result<(), CheckError> {
-        self.steps += 1;
+    // ---- Scheduling ----
 
-        // Detect self-loop: same machine transitioning to the same state repeatedly
-        let key = (id, target.to_string());
-        if self.last_atomic_state.as_ref() == Some(&key) {
-            self.same_state_count += 1;
-        } else {
-            self.last_atomic_state = Some(key);
-            self.same_state_count = 1;
+    /// Machines that can take a step: not halted, not running, and with a
+    /// start entry pending, an event they would dequeue, or a null handler.
+    fn enabled_machines(&self) -> Vec<usize> {
+        (0..self.instances.len())
+            .filter(|&id| !self.running.contains(&id) && self.is_enabled(id))
+            .collect()
+    }
+
+    fn is_enabled(&self, id: usize) -> bool {
+        let inst = &self.instances[id];
+        if inst.is_spec || inst.halted {
+            return false;
         }
+        if inst.init.is_some() {
+            return true;
+        }
+        let Some(state) = self.state_decl(id) else {
+            return false;
+        };
+        inst.queue.iter().any(|(e, _)| !defers(state, e)) || handles(state, "null")
+    }
 
+    fn choose_machine(&mut self, options: &[usize]) -> usize {
+        if options.len() == 1 {
+            return options[0];
+        }
+        let id = self.chooser.machine(options);
+        self.choices.push(Choice::Machine(id));
+        id
+    }
+
+    /// `$` (unfair) or `$$` (fair).
+    fn choose_bool(&mut self, fair: bool) -> Exec<bool> {
+        self.count_step()?;
+        let b = self.chooser.boolean(fair);
+        self.choices.push(Choice::Bool(b));
+        Ok(b)
+    }
+
+    fn choose_index(&mut self, n: usize) -> Exec<usize> {
+        self.count_step()?;
+        if n == 1 {
+            return Ok(0);
+        }
+        let i = self.chooser.index(n);
+        self.choices.push(Choice::Int(i));
+        Ok(i)
+    }
+
+    /// Accounts for one scheduling step, as upstream P counts them: choosing
+    /// the machine that runs next, and every send, `new` and nondeterministic
+    /// choice. Enforces the step limit and, in fair runs, the liveness
+    /// temperature of hot monitors.
+    fn count_step(&mut self) -> Exec<()> {
         if self.steps >= self.max_steps {
-            // At step limit: if we burned most steps in a self-loop, it's infinite
-            if self.same_state_count >= self.max_steps * 3 / 4 {
-                return Err(CheckError {
-                    message: format!(
-                        "liveness violation: infinite loop in machine '{}' (state '{target}')",
-                        self.instances[id].machine_name
-                    ),
-                });
-            }
+            return Err(Interrupt::Abort);
+        }
+        self.steps += 1;
+        self.chain = 0;
+        if !self.fair {
             return Ok(());
         }
-        let from_state = self.instances[id].current_state.clone();
-        debug!(
-            "transition {}[{}] -> {}",
-            self.instances[id].machine_name, from_state, target
-        );
-        self.tracer.record(
-            super::trace::TraceKind::StateTransition,
-            &self.instances[id].machine_name,
-            id,
-            &from_state,
-            target.to_string(),
-        );
-        self.run_exit_handler(id)?;
-        self.instances[id].current_state = target.to_string();
-        let machine_name = self.instances[id].machine_name.clone();
-        let machine = self.machines.get(&machine_name).unwrap().clone();
-
-        // Reset liveness temperature on entry to cold state (spec monitors)
-        if self.instances[id].is_spec {
-            let target_state = machine.body.states.iter().find(|s| s.name == target);
-            if let Some(state) = target_state
-                && state.temperature == Some(Temperature::Cold)
-            {
-                trace!(
-                    "liveness: spec '{}' entered cold state '{}', temperature reset",
-                    machine_name, target
-                );
-                self.instances[id].liveness_temperature = 0;
+        // As upstream P: a monitor hot for half of the step bound is unlikely
+        // to cool down later in the run.
+        let threshold = self.max_steps / 2;
+        for id in 0..self.instances.len() {
+            let inst = &self.instances[id];
+            if !inst.is_spec || self.temperature_of(inst) != Some(Temperature::Hot) {
+                continue;
+            }
+            let inst = &mut self.instances[id];
+            inst.temperature += 1;
+            if inst.temperature > threshold {
+                return Err(Interrupt::Bug(
+                    TraceKind::LivenessViolation,
+                    format!(
+                        "liveness violation: monitor '{}' stayed in hot state '{}' for more than {threshold} steps",
+                        inst.machine, inst.state
+                    ),
+                ));
             }
         }
-        let state = machine
+        Ok(())
+    }
+
+    fn temperature_of(&self, inst: &Instance) -> Option<Temperature> {
+        self.index
+            .machine(&inst.machine)?
             .body
             .states
             .iter()
-            .find(|s| s.name == *target)
-            .unwrap()
-            .clone();
-        self.run_entry_handler(id, &state, payload)?;
-        Ok(())
+            .find(|s| s.name == inst.state)?
+            .temperature
     }
 
-    fn run_event_handler(
-        &mut self,
-        id: usize,
-        machine: &MachineDecl,
-        on: &OnEventDoAction,
-        payload: Option<PValue>,
-    ) -> Result<HandlerOutcome, CheckError> {
-        if let Some(handler) = &on.anon_handler {
-            let mut env = self.make_env(id);
-            if let Some(param) = &handler.param {
-                env.insert(param.name.clone(), payload.unwrap_or(PValue::Null));
-            }
-            self.exec_body(id, machine, &handler.body, &mut env)
-        } else if let Some(fn_name) = &on.fun_name {
-            let args = if let Some(p) = payload {
-                vec![p]
-            } else {
-                Vec::new()
-            };
-            self.call_function(id, machine, fn_name, &args)?;
-            Ok(HandlerOutcome::Normal)
-        } else {
-            Ok(HandlerOutcome::Normal)
+    /// Runs `f` with machine `id` marked as running.
+    fn in_handler<T>(&mut self, id: usize, f: impl FnOnce(&mut Self) -> Exec<T>) -> Exec<T> {
+        self.running.push(id);
+        let result = f(self);
+        // A bug leaves the stack in place so the report can name the machine.
+        if !matches!(result, Err(Interrupt::Bug(..))) {
+            self.running.pop();
         }
-    }
-
-    fn handle_outcome(&mut self, id: usize, outcome: HandlerOutcome) -> Result<(), CheckError> {
-        match outcome {
-            HandlerOutcome::Normal
-            | HandlerOutcome::Return(_)
-            | HandlerOutcome::Break
-            | HandlerOutcome::Continue => {
-                self.atomic_steps = 0;
-                Ok(())
-            }
-            HandlerOutcome::Raised(event, payload) => {
-                self.atomic_steps += 1;
-                if self.atomic_steps > 5000 {
-                    return Err(CheckError {
-                        message: format!(
-                            "liveness violation: infinite atomic loop in machine '{}' state '{}'",
-                            self.instances[id].machine_name, self.instances[id].current_state
-                        ),
-                    });
-                }
-                debug!(
-                    "raise '{}' in machine {}[{}] state={}",
-                    event, self.instances[id].machine_name, id, self.instances[id].current_state
-                );
-                self.tracer.record(
-                    super::trace::TraceKind::RaiseEvent,
-                    &self.instances[id].machine_name,
-                    id,
-                    &self.instances[id].current_state,
-                    format!("raise {}", event),
-                );
-                if event == "halt" {
-                    // Check if there's a handler for halt in the current state
-                    // before actually halting
-                    let machine_name = self.instances[id].machine_name.clone();
-                    let current_state = self.instances[id].current_state.clone();
-                    let machine = self.machines.get(&machine_name).unwrap().clone();
-                    let state = machine.body.states.iter().find(|s| s.name == current_state);
-                    let has_halt_handler = state.is_some_and(|s| {
-                        s.items.iter().any(|item| match item {
-                            StateBodyItem::OnEventDoAction(on) => {
-                                on.events.contains(&"halt".to_string())
-                            }
-                            StateBodyItem::OnEventGotoState(on) => {
-                                on.events.contains(&"halt".to_string())
-                            }
-                            _ => false,
-                        })
-                    });
-                    if !has_halt_handler {
-                        self.instances[id].halted = true;
-                        return Ok(());
-                    }
-                    // Fall through to process halt as a regular event
-                }
-                self.instances[id].event_queue.push_front((event, payload));
-                self.steps += 1;
-                if self.steps >= self.max_steps {
-                    return Ok(());
-                }
-                self.step_machine(id)
-            }
-            HandlerOutcome::GotoState(target, payload) => {
-                self.atomic_steps += 1;
-                if self.atomic_steps > 5000 {
-                    return Err(CheckError {
-                        message: format!(
-                            "liveness violation: infinite atomic loop in machine '{}' state '{}'",
-                            self.instances[id].machine_name, self.instances[id].current_state
-                        ),
-                    });
-                }
-                self.transition_to_state(id, &target, payload)
-            }
-            HandlerOutcome::Halted => {
-                self.instances[id].halted = true;
-                Ok(())
-            }
-        }
-    }
-
-    fn make_env(&self, id: usize) -> HashMap<String, PValue> {
-        let inst = &self.instances[id];
-        trace!(
-            "make_env {}[{}] state={}",
-            inst.machine_name, id, inst.current_state
-        );
-        inst.fields.clone()
-    }
-
-    fn sync_env_to_fields(&mut self, id: usize, env: &HashMap<String, PValue>) {
-        let inst = &mut self.instances[id];
-        for (name, val) in env {
-            if inst.fields.contains_key(name) {
-                trace!("sync field {}[{}] = {}", inst.machine_name, name, val);
-                inst.fields.insert(name.clone(), val.clone());
-            }
-        }
-    }
-
-    // ---- Statement/expression execution ----
-
-    fn exec_body(
-        &mut self,
-        id: usize,
-        machine: &MachineDecl,
-        body: &FunctionBody,
-        env: &mut HashMap<String, PValue>,
-    ) -> Result<HandlerOutcome, CheckError> {
-        // Track local variable names that shadow machine fields.
-        // Save the field values so we can restore them after sync.
-        let mut shadowed_fields: HashMap<String, PValue> = HashMap::new();
-
-        for var in &body.var_decls {
-            let default = self.default_value_for_type(&var.ty);
-            for name in &var.names {
-                // If this local shadows a machine field or existing env var, save the value
-                if let Some(existing) = env.get(name) {
-                    shadowed_fields.insert(name.clone(), existing.clone());
-                } else if self.instances[id].fields.contains_key(name) {
-                    shadowed_fields.insert(name.clone(), self.instances[id].fields[name].clone());
-                }
-                env.insert(name.clone(), default.clone());
-            }
-        }
-
-        let result = (|| -> Result<HandlerOutcome, CheckError> {
-            for stmt in &body.stmts {
-                let outcome = self.exec_stmt(id, machine, stmt, env)?;
-                match outcome {
-                    HandlerOutcome::Normal => {}
-                    other => {
-                        self.sync_env_to_fields(id, env);
-                        return Ok(other);
-                    }
-                }
-            }
-            self.sync_env_to_fields(id, env);
-            Ok(HandlerOutcome::Normal)
-        })();
-
-        // Restore state: remove locally declared variables from env and fields
-        for var in &body.var_decls {
-            for name in &var.names {
-                if let Some(saved_val) = shadowed_fields.get(name) {
-                    // Restore the previous value (variable or field that was shadowed)
-                    env.insert(name.clone(), saved_val.clone());
-                    self.instances[id]
-                        .fields
-                        .insert(name.clone(), saved_val.clone());
-                } else {
-                    // Variable didn't exist before — remove it from env
-                    env.remove(name);
-                    // Don't remove from fields (it might be a field set during the handler
-                    // that wasn't shadowed, like `z` or `ts.a`)
-                }
-            }
-        }
-
         result
     }
 
-    fn exec_stmt(
+    /// The scheduling point inside `id`'s handler right before a send or a
+    /// `new`, where upstream P has it. In preemptive runs, other machines may
+    /// take steps before it continues, each choice as likely as continuing.
+    /// Machines whose handlers are suspended further down the stack wait
+    /// until this one finishes.
+    fn scheduling_point(&mut self, id: usize) -> Exec<()> {
+        if !self.preemptive {
+            return self.count_step();
+        }
+        loop {
+            let mut options = vec![id];
+            options.extend(self.enabled_machines());
+            let pick = self.choose_machine(&options);
+            self.count_step()?;
+            if pick == id {
+                return Ok(());
+            }
+            self.in_handler(pick, |rt| rt.step_machine(pick))?;
+        }
+    }
+
+    // ---- Machines ----
+
+    fn create_instance(
+        &mut self,
+        name: &str,
+        is_spec: bool,
+        payload: Option<PValue>,
+    ) -> Exec<usize> {
+        let index = Arc::clone(&self.index);
+        let machine_name = if index.machine(name).is_some() {
+            name.to_string()
+        } else if let Some(bound) = self.test.as_ref().and_then(|t| t.bindings.get(name)) {
+            bound.clone()
+        } else {
+            return bug(format!("cannot create '{name}': no machine implements it"));
+        };
+        let Some(machine) = index.machine(&machine_name) else {
+            return bug(format!(
+                "cannot create '{name}': machine '{machine_name}' is not declared"
+            ));
+        };
+        let Some(start) = machine.body.states.iter().find(|s| s.is_start) else {
+            return bug(format!("machine '{machine_name}' has no start state"));
+        };
+
+        let mut fields = HashMap::new();
+        for var in &machine.body.vars {
+            let default = self.default_value(&var.ty);
+            for name in &var.names {
+                fields.insert(name.clone(), default.clone());
+            }
+        }
+        let id = self.instances.len();
+        debug!("create {machine_name}#{id} in {}", start.name);
+        self.tracer.record(
+            TraceKind::CreateMachine,
+            &machine_name,
+            id,
+            &start.name,
+            format!("new {machine_name}"),
+        );
+        self.instances.push(Instance {
+            machine: machine_name,
+            state: start.name.clone(),
+            fields,
+            queue: VecDeque::new(),
+            init: Some(payload),
+            halted: false,
+            halt_pending: false,
+            awaiting: None,
+            is_spec,
+            temperature: 0,
+        });
+        Ok(id)
+    }
+
+    fn state_decl(&self, id: usize) -> Option<&StateDecl> {
+        state_in(&self.index, &self.instances[id])
+    }
+
+    /// One scheduling step of a machine: its start entry, or the next event.
+    fn step_machine(&mut self, id: usize) -> Exec<()> {
+        if self.instances[id].halted {
+            return Ok(());
+        }
+        if self.instances[id].init.is_some() {
+            return self.start(id);
+        }
+        let Some((event, payload)) = self.dequeue(id) else {
+            return Ok(());
+        };
+        let inst = &self.instances[id];
+        self.tracer.record(
+            TraceKind::DequeueEvent,
+            &inst.machine,
+            id,
+            &inst.state,
+            event.clone(),
+        );
+        self.handle_event(id, event, payload)
+    }
+
+    /// Runs the start state's entry.
+    fn start(&mut self, id: usize) -> Exec<()> {
+        let payload = self.instances[id].init.take().flatten();
+        let next = match self.enter_state(id, payload)? {
+            Entered::Done => None,
+            Entered::Raised(event) => Some(event),
+            Entered::Goto(target, payload) => self.transition(id, target, None, payload)?,
+        };
+        self.handle_chain(id, next)
+    }
+
+    /// The first event the machine would handle: ignored events before it are
+    /// dropped and deferred ones stay queued. Without one, a null event if
+    /// the state has a null handler.
+    fn dequeue(&mut self, id: usize) -> Option<Event> {
+        let index = Arc::clone(&self.index);
+        let state = state_in(&index, &self.instances[id])?;
+        let queue = &mut self.instances[id].queue;
+        let mut pos = 0;
+        while pos < queue.len() {
+            let name = &queue[pos].0;
+            if ignores(state, name) {
+                queue.remove(pos);
+            } else if defers(state, name) {
+                pos += 1;
+            } else {
+                return queue.remove(pos);
+            }
+        }
+        handles(state, "null").then(|| ("null".to_string(), None))
+    }
+
+    /// Handles an event, then any events raised while handling it.
+    fn handle_event(&mut self, id: usize, event: String, payload: Option<PValue>) -> Exec<()> {
+        self.handle_chain(id, Some((event, payload)))
+    }
+
+    fn handle_chain(&mut self, id: usize, mut next: Option<Event>) -> Exec<()> {
+        let index = Arc::clone(&self.index);
+        while let Some((event, payload)) = next.take() {
+            if self.instances[id].halted {
+                break;
+            }
+            self.extend_chain(id)?;
+            let Some(state) = state_in(&index, &self.instances[id]) else {
+                let inst = &self.instances[id];
+                return bug(format!(
+                    "state '{}' of machine '{}' is not declared",
+                    inst.state, inst.machine
+                ));
+            };
+
+            match find_handler(state, &event) {
+                Some(Handler::Do(on)) => {
+                    let result = match (&on.anon_handler, &on.fun_name) {
+                        (Some(h), _) => self.run_anon(id, h, payload),
+                        (None, Some(name)) => self.call_named(id, name, payload),
+                        (None, None) => Ok(()),
+                    };
+                    next = self.after_handler(id, result)?;
+                }
+                Some(Handler::Goto(on)) => {
+                    next = self.goto_with(id, on, payload)?;
+                }
+                Some(Handler::Ignore) => {}
+                None if event == "halt" => self.halt(id),
+                None => {
+                    let inst = &self.instances[id];
+                    let message = if inst.is_spec {
+                        format!(
+                            "monitor '{}' received event '{event}' that cannot be handled in state '{}'",
+                            inst.machine, inst.state
+                        )
+                    } else {
+                        format!(
+                            "unhandled event '{event}' in state '{}' of machine '{}'",
+                            inst.state, inst.machine
+                        )
+                    };
+                    return Err(Interrupt::Bug(TraceKind::UnhandledEvent, message));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns the outcome of a handler into the next event to handle,
+    /// performing a `goto` (and the chain of transitions it starts).
+    fn after_handler(&mut self, id: usize, result: Exec<()>) -> Exec<Option<Event>> {
+        match result {
+            Ok(()) => Ok(None),
+            Err(Interrupt::Raise(event, payload)) => {
+                self.trace_raise(id, &event);
+                Ok(Some((event, payload)))
+            }
+            Err(Interrupt::Goto(target, payload)) => self.transition(id, target, None, payload),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn goto_with(
         &mut self,
         id: usize,
-        machine: &MachineDecl,
-        stmt: &Stmt,
-        env: &mut HashMap<String, PValue>,
-    ) -> Result<HandlerOutcome, CheckError> {
+        on: &OnEventGotoState,
+        payload: Option<PValue>,
+    ) -> Exec<Option<Event>> {
+        let with = match (&on.with_anon_handler, &on.with_fun_name) {
+            (Some(h), _) => Some(WithHandler::Anon(h)),
+            (None, Some(name)) => Some(WithHandler::Named(name)),
+            (None, None) => None,
+        };
+        self.transition(id, on.target.clone(), with, payload)
+    }
+
+    /// Leaves the current state (exit handler, then the transition's `with`
+    /// handler) and enters `target`, following further `goto`s.
+    fn transition(
+        &mut self,
+        id: usize,
+        mut target: String,
+        mut with: Option<WithHandler>,
+        mut payload: Option<PValue>,
+    ) -> Exec<Option<Event>> {
+        loop {
+            self.extend_chain(id)?;
+            self.exit_state(id)?;
+            if let Some(handler) = with.take() {
+                let result = match handler {
+                    WithHandler::Anon(h) => self.run_anon(id, h, payload.clone()),
+                    WithHandler::Named(name) => self.call_named(id, name, payload.clone()),
+                };
+                self.only_halt(id, result, "transition handler")?;
+            }
+            if self.instances[id].halted {
+                return Ok(None);
+            }
+
+            let inst = &self.instances[id];
+            debug!("{}#{id}: {} -> {target}", inst.machine, inst.state);
+            self.tracer.record(
+                TraceKind::StateTransition,
+                &inst.machine,
+                id,
+                &inst.state,
+                target.clone(),
+            );
+            if self.state_exists(id, &target) {
+                self.instances[id].state = target.clone();
+            } else {
+                return bug(format!(
+                    "goto to unknown state '{target}' in machine '{}'",
+                    self.instances[id].machine
+                ));
+            }
+            if self.instances[id].is_spec
+                && self.state_decl(id).and_then(|s| s.temperature) == Some(Temperature::Cold)
+            {
+                self.instances[id].temperature = 0;
+            }
+
+            match self.enter_state(id, payload.take())? {
+                Entered::Done => return Ok(None),
+                Entered::Raised(event) => return Ok(Some(event)),
+                Entered::Goto(next, next_payload) => {
+                    target = next;
+                    payload = next_payload;
+                }
+            }
+        }
+    }
+
+    fn state_exists(&self, id: usize, state: &str) -> bool {
+        self.index
+            .machine(&self.instances[id].machine)
+            .is_some_and(|m| m.body.states.iter().any(|s| s.name == state))
+    }
+
+    /// Runs the current state's entry handler.
+    fn enter_state(&mut self, id: usize, payload: Option<PValue>) -> Exec<Entered> {
+        let index = Arc::clone(&self.index);
+        let entry = state_in(&index, &self.instances[id]).and_then(|s| {
+            s.items.iter().find_map(|item| match item {
+                StateBodyItem::Entry(e) => Some(e),
+                _ => None,
+            })
+        });
+        let result = match entry {
+            Some(EntryExit {
+                anon_handler: Some(h),
+                ..
+            }) => self.run_anon(id, h, payload),
+            Some(EntryExit {
+                fun_name: Some(name),
+                ..
+            }) => self.call_named(id, name, payload),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => Ok(Entered::Done),
+            Err(Interrupt::Raise(event, p)) => {
+                self.trace_raise(id, &event);
+                Ok(Entered::Raised((event, p)))
+            }
+            Err(Interrupt::Goto(target, p)) => Ok(Entered::Goto(target, p)),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn exit_state(&mut self, id: usize) -> Exec<()> {
+        let index = Arc::clone(&self.index);
+        let exit = state_in(&index, &self.instances[id]).and_then(|s| {
+            s.items.iter().find_map(|item| match item {
+                StateBodyItem::Exit(e) => Some(e),
+                _ => None,
+            })
+        });
+        let result = match exit {
+            Some(EntryExit {
+                anon_handler: Some(h),
+                ..
+            }) => self.run_anon(id, h, None),
+            Some(EntryExit {
+                fun_name: Some(name),
+                ..
+            }) => self.call_named(id, name, None),
+            _ => Ok(()),
+        };
+        self.only_halt(id, result, "exit handler")
+    }
+
+    /// Exit and transition handlers may halt the machine but not raise
+    /// other events or change state.
+    fn only_halt(&mut self, id: usize, result: Exec<()>, what: &str) -> Exec<()> {
+        match result {
+            Err(Interrupt::Raise(event, _)) if event == "halt" => {
+                self.halt(id);
+                Ok(())
+            }
+            Err(Interrupt::Raise(event, _)) => bug(format!("{what} raised event '{event}'")),
+            Err(Interrupt::Goto(target, _)) => bug(format!("{what} performed goto '{target}'")),
+            other => other,
+        }
+    }
+
+    /// Counts a raised event or transition. A machine that keeps raising or
+    /// changing state without reaching a scheduling step would run forever.
+    fn extend_chain(&mut self, id: usize) -> Exec<()> {
+        self.chain += 1;
+        if self.chain > ATOMIC_CHAIN_LIMIT {
+            let inst = &self.instances[id];
+            return Err(Interrupt::Bug(
+                TraceKind::LivenessViolation,
+                format!(
+                    "infinite loop: machine '{}' raised events or changed state {ATOMIC_CHAIN_LIMIT} times \
+                     without waiting for an event (in state '{}')",
+                    inst.machine, inst.state
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn halt(&mut self, id: usize) {
+        let inst = &mut self.instances[id];
+        inst.halted = true;
+        inst.queue.clear();
+        self.tracer
+            .record(TraceKind::Halted, &inst.machine, id, &inst.state, "halted");
+    }
+
+    fn trace_raise(&mut self, id: usize, event: &str) {
+        let inst = &self.instances[id];
+        self.tracer
+            .record(TraceKind::RaiseEvent, &inst.machine, id, &inst.state, event);
+    }
+
+    // ---- Handlers and functions ----
+
+    fn run_anon(
+        &mut self,
+        id: usize,
+        handler: &AnonEventHandler,
+        payload: Option<PValue>,
+    ) -> Exec<()> {
+        let mut frame = Frame {
+            id,
+            locals: HashMap::new(),
+            fields: true,
+        };
+        if let Some(param) = &handler.param {
+            frame
+                .locals
+                .insert(param.name.clone(), payload.unwrap_or(PValue::Null));
+        }
+        let result = self
+            .exec_function_body(&mut frame, &handler.body)
+            .map(|_| ());
+        self.finish_handler(id, result)
+    }
+
+    /// Runs a named handler function with the event payload as its argument.
+    fn call_named(&mut self, id: usize, name: &str, payload: Option<PValue>) -> Exec<()> {
+        let index = Arc::clone(&self.index);
+        let (fun, in_machine) = find_function(&index, &self.instances[id].machine, name)?;
+        // A handler function without a parameter ignores the payload.
+        let args = if fun.params.is_empty() {
+            Vec::new()
+        } else {
+            payload.into_iter().collect()
+        };
+        let result = self.call(id, fun, in_machine, args).map(|_| ());
+        self.finish_handler(id, result)
+    }
+
+    /// As in upstream P, a `halt` that a `receive` took without a case for it
+    /// is raised once the handler ends, replacing how the handler ended.
+    fn finish_handler(&mut self, id: usize, result: Exec<()>) -> Exec<()> {
+        if matches!(result, Err(Interrupt::Bug(..) | Interrupt::Abort)) {
+            return result;
+        }
+        if std::mem::take(&mut self.instances[id].halt_pending) {
+            return Err(Interrupt::Raise("halt".to_string(), None));
+        }
+        result
+    }
+
+    fn call(
+        &mut self,
+        id: usize,
+        fun: &FunDecl,
+        in_machine: bool,
+        args: Vec<PValue>,
+    ) -> Exec<Option<PValue>> {
+        let Some(body) = &fun.body else {
+            return bug(format!(
+                "foreign function '{}' cannot be executed: Party does not run foreign code",
+                fun.name
+            ));
+        };
+        if args.len() != fun.params.len() {
+            return bug(format!(
+                "function '{}' expects {} arguments, got {}",
+                fun.name,
+                fun.params.len(),
+                args.len()
+            ));
+        }
+        let mut frame = Frame {
+            id,
+            locals: fun
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .zip(args)
+                .collect(),
+            fields: in_machine,
+        };
+        match self.exec_function_body(&mut frame, body)? {
+            Flow::Return(value) => Ok(value),
+            _ => Ok(None),
+        }
+    }
+
+    fn exec_function_body(&mut self, frame: &mut Frame, body: &FunctionBody) -> Exec<Flow> {
+        for var in &body.var_decls {
+            let default = self.default_value(&var.ty);
+            for name in &var.names {
+                frame.locals.insert(name.clone(), default.clone());
+            }
+        }
+        for stmt in &body.stmts {
+            match self.exec_stmt(frame, stmt)? {
+                Flow::Normal => {}
+                flow => return Ok(flow),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    // ---- Statements ----
+
+    fn exec_stmt(&mut self, f: &mut Frame, stmt: &Stmt) -> Exec<Flow> {
         match stmt {
             Stmt::Compound(stmts, _) => {
                 for s in stmts {
-                    let o = self.exec_stmt(id, machine, s, env)?;
-                    match o {
-                        HandlerOutcome::Normal => {}
-                        other => return Ok(other),
+                    match self.exec_stmt(f, s)? {
+                        Flow::Normal => {}
+                        flow => return Ok(flow),
                     }
                 }
-                Ok(HandlerOutcome::Normal)
+                Ok(Flow::Normal)
             }
-            Stmt::Assert { expr, message, .. } => {
-                let val = self.eval_expr(id, machine, expr, env)?;
-                if !val.to_bool() {
-                    let msg = if let Some(m) = message {
-                        let mv = self.eval_expr(id, machine, m, env)?;
-                        format!("Assertion failed: {mv}")
-                    } else {
-                        format!("Assertion failed: {:?}", expr)
-                    };
-                    self.tracer.record(
-                        super::trace::TraceKind::AssertionFailed,
-                        &self.instances[id].machine_name,
-                        id,
-                        &self.instances[id].current_state,
-                        &msg,
-                    );
-                    return Err(CheckError { message: msg });
+            Stmt::Assert {
+                expr,
+                message,
+                span,
+            } => {
+                if self.eval_bool(f, expr, "assert")? {
+                    return Ok(Flow::Normal);
                 }
-                Ok(HandlerOutcome::Normal)
+                let text = match message {
+                    Some(m) => self.eval(f, m)?.to_string(),
+                    None => self.describe(expr, *span),
+                };
+                Err(Interrupt::Bug(
+                    TraceKind::AssertionFailed,
+                    format!("Assertion failed: {text}"),
+                ))
             }
-            Stmt::Assume { .. } => Ok(HandlerOutcome::Normal),
+            // `assume` only constrains the PVerifier backend.
+            Stmt::Assume { .. } => Ok(Flow::Normal),
             Stmt::Print { message, .. } => {
-                let val = self.eval_expr(id, machine, message, env)?;
-                debug!("[P print] {val}");
-                Ok(HandlerOutcome::Normal)
+                let value = self.eval(f, message)?;
+                debug!("[print] {value}");
+                Ok(Flow::Normal)
             }
             Stmt::Return { value, .. } => {
-                let val = if let Some(v) = value {
-                    Some(self.eval_expr(id, machine, v, env)?)
-                } else {
-                    None
+                let value = match value {
+                    Some(v) => Some(self.eval(f, v)?),
+                    None => None,
                 };
-                Ok(HandlerOutcome::Return(val))
+                Ok(Flow::Return(value))
             }
-            Stmt::Break(_) => Ok(HandlerOutcome::Break),
-            Stmt::Continue(_) => Ok(HandlerOutcome::Continue),
+            Stmt::Break(_) => Ok(Flow::Break),
+            Stmt::Continue(_) => Ok(Flow::Continue),
             Stmt::Assign { lvalue, rvalue, .. } => {
-                let val = self.eval_expr(id, machine, rvalue, env)?;
-                self.set_lvalue(id, lvalue, val, env)?;
-                Ok(HandlerOutcome::Normal)
+                let value = self.eval(f, rvalue)?;
+                self.assign(f, lvalue, value)?;
+                Ok(Flow::Normal)
             }
             Stmt::Insert {
                 lvalue,
@@ -1343,99 +945,84 @@ impl Runtime {
                 value,
                 ..
             } => {
-                let idx = self.eval_expr(id, machine, index, env)?;
-                let val = self.eval_expr(id, machine, value, env)?;
-                let mut target = self.read_lvalue(id, lvalue, env);
+                let key = self.eval(f, index)?;
+                let value = self.eval(f, value)?;
+                let mut target = self.read_lvalue(f, lvalue)?;
                 match &mut target {
                     PValue::Seq(seq) => {
-                        let i = idx.as_int().unwrap_or(0) as usize;
-                        if i > seq.len() {
-                            return Err(CheckError {
-                                message: format!(
-                                    "index out of bounds: inserting at index {i} in sequence of size {}",
-                                    seq.len()
-                                ),
-                            });
-                        }
-                        seq.insert(i, val);
+                        let i = seq_index(&key, seq.len() + 1, "insert into")?;
+                        seq.insert(i, value);
                     }
                     PValue::Map(map) => {
-                        map.insert(idx, val);
+                        if map.contains_key(&key) {
+                            return bug(format!("key {key} is already in the map"));
+                        }
+                        map.insert(key, value);
                     }
-                    _ => {}
+                    other => return bug(format!("cannot insert into {other}")),
                 }
-                self.set_lvalue(id, lvalue, target, env)?;
-                Ok(HandlerOutcome::Normal)
+                self.assign(f, lvalue, target)?;
+                Ok(Flow::Normal)
             }
             Stmt::AddToSet { lvalue, value, .. } => {
-                let val = self.eval_expr(id, machine, value, env)?;
-                let mut target = self.read_lvalue(id, lvalue, env);
-                if let PValue::Set(set) = &mut target
-                    && !set.contains(&val)
-                {
-                    set.push(val);
-                    set.sort();
+                let value = self.eval(f, value)?;
+                let mut target = self.read_lvalue(f, lvalue)?;
+                match &mut target {
+                    PValue::Set(set) => {
+                        if let Err(pos) = set.binary_search(&value) {
+                            set.insert(pos, value);
+                        }
+                    }
+                    other => return bug(format!("cannot add an element to {other}")),
                 }
-                self.set_lvalue(id, lvalue, target, env)?;
-                Ok(HandlerOutcome::Normal)
+                self.assign(f, lvalue, target)?;
+                Ok(Flow::Normal)
             }
-            Stmt::Remove {
-                lvalue,
-                key,
-                span: _,
-            } => {
-                let k = self.eval_expr(id, machine, key, env)?;
-                let mut target = self.read_lvalue(id, lvalue, env);
+            Stmt::Remove { lvalue, key, .. } => {
+                let key = self.eval(f, key)?;
+                let mut target = self.read_lvalue(f, lvalue)?;
                 match &mut target {
                     PValue::Seq(seq) => {
-                        let i = k.as_int().unwrap_or(0) as usize;
-                        if i >= seq.len() {
-                            return Err(CheckError {
-                                message: format!(
-                                    "index out of bounds: removing index {i} from sequence of size {}",
-                                    seq.len()
-                                ),
-                            });
-                        }
+                        let i = seq_index(&key, seq.len(), "remove from")?;
                         seq.remove(i);
                     }
+                    // Removing an absent key or element does nothing, as in upstream P.
                     PValue::Map(map) => {
-                        if !map.contains_key(&k) {
-                            return Err(CheckError {
-                                message: format!("key not found in map: {k}"),
-                            });
-                        }
-                        map.remove(&k);
+                        map.remove(&key);
                     }
-                    PValue::Set(set) => {
-                        set.retain(|v| v != &k);
-                    }
-                    _ => {}
+                    PValue::Set(set) => set.retain(|v| v != &key),
+                    other => return bug(format!("cannot remove from {other}")),
                 }
-                self.set_lvalue(id, lvalue, target, env)?;
-                Ok(HandlerOutcome::Normal)
+                self.assign(f, lvalue, target)?;
+                Ok(Flow::Normal)
             }
             Stmt::While { cond, body, .. } => {
-                let mut loop_iters = 0;
-                loop {
-                    let c = self.eval_expr(id, machine, cond, env)?;
-                    if !c.to_bool() {
-                        break;
+                // A loop that reaches scheduling steps ends at the step limit;
+                // one that never does would run forever.
+                let mut iterations = 0;
+                let mut last_step = self.steps;
+                while self.eval_bool(f, cond, "while")? {
+                    if self.steps != last_step {
+                        last_step = self.steps;
+                        iterations = 0;
                     }
-                    let o = self.exec_stmt(id, machine, body, env)?;
-                    match o {
-                        HandlerOutcome::Normal | HandlerOutcome::Continue => {}
-                        HandlerOutcome::Break => break,
-                        other => return Ok(other),
+                    iterations += 1;
+                    if iterations > LOOP_ITERATION_LIMIT {
+                        return Err(Interrupt::Bug(
+                            TraceKind::LivenessViolation,
+                            format!(
+                                "infinite loop: while loop ran {LOOP_ITERATION_LIMIT} iterations without \
+                                 sending, creating a machine or making a choice"
+                            ),
+                        ));
                     }
-                    loop_iters += 1;
-                    // Cap loop iterations to prevent infinite loops,
-                    // but don't count as scheduling steps
-                    if loop_iters > 100000 {
-                        break;
+                    match self.exec_stmt(f, body)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        flow @ Flow::Return(_) => return Ok(flow),
                     }
                 }
-                Ok(HandlerOutcome::Normal)
+                Ok(Flow::Normal)
             }
             Stmt::Foreach {
                 item,
@@ -1443,23 +1030,20 @@ impl Runtime {
                 body,
                 ..
             } => {
-                let col = self.eval_expr(id, machine, collection, env)?;
-                let items: Vec<PValue> = match col {
-                    PValue::Seq(s) => s,
-                    PValue::Set(s) => s,
-                    PValue::Map(m) => m.keys().cloned().collect(),
-                    _ => Vec::new(),
+                let items = match self.eval(f, collection)? {
+                    PValue::Seq(items) | PValue::Set(items) => items,
+                    PValue::Map(map) => map.into_keys().collect(),
+                    other => return bug(format!("cannot iterate over {other}")),
                 };
-                for elem in items {
-                    env.insert(item.clone(), elem);
-                    let o = self.exec_stmt(id, machine, body, env)?;
-                    match o {
-                        HandlerOutcome::Normal | HandlerOutcome::Continue => {}
-                        HandlerOutcome::Break => break,
-                        other => return Ok(other),
+                for value in items {
+                    self.set_var(f, item, value)?;
+                    match self.exec_stmt(f, body)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        flow @ Flow::Return(_) => return Ok(flow),
                     }
                 }
-                Ok(HandlerOutcome::Normal)
+                Ok(Flow::Normal)
             }
             Stmt::If {
                 cond,
@@ -1467,96 +1051,29 @@ impl Runtime {
                 else_branch,
                 ..
             } => {
-                let c = self.eval_expr(id, machine, cond, env)?;
-                if c.to_bool() {
-                    self.exec_stmt(id, machine, then_branch, env)
-                } else if let Some(eb) = else_branch {
-                    self.exec_stmt(id, machine, eb, env)
+                if self.eval_bool(f, cond, "if")? {
+                    self.exec_stmt(f, then_branch)
+                } else if let Some(else_branch) = else_branch {
+                    self.exec_stmt(f, else_branch)
                 } else {
-                    Ok(HandlerOutcome::Normal)
+                    Ok(Flow::Normal)
                 }
             }
             Stmt::CtorStmt {
                 interface, args, ..
             } => {
-                let mut arg_vals = Vec::new();
-                for a in args {
-                    arg_vals.push(self.eval_expr(id, machine, a, env)?);
-                }
-                let payload = match arg_vals.len() {
-                    0 => None,
-                    1 => Some(arg_vals.into_iter().next().unwrap()),
-                    _ => Some(PValue::Tuple(arg_vals)),
-                };
-                self.create_machine(interface, payload)?;
-                Ok(HandlerOutcome::Normal)
+                let payload = self.eval_payload(f, args)?;
+                self.new_machine(f.id, interface, payload)?;
+                Ok(Flow::Normal)
             }
             Stmt::FunCall { name, args, .. } => {
-                let mut arg_vals = Vec::new();
-                for a in args {
-                    arg_vals.push(self.eval_expr(id, machine, a, env)?);
-                }
-                // Sync env to fields before call so callee sees current state
-                self.sync_env_to_fields(id, env);
-                let result = self.call_function(id, machine, name, &arg_vals)?;
-                // Re-sync fields to env after call so caller sees callee's changes
-                for (fname, fval) in &self.instances[id].fields {
-                    if env.contains_key(fname) {
-                        env.insert(fname.clone(), fval.clone());
-                    }
-                }
-                match result {
-                    HandlerOutcome::Return(_)
-                    | HandlerOutcome::Normal
-                    | HandlerOutcome::Break
-                    | HandlerOutcome::Continue => Ok(HandlerOutcome::Normal),
-                    other => Ok(other),
-                }
+                self.eval_call(f, name, args)?;
+                Ok(Flow::Normal)
             }
             Stmt::Raise { event, args, .. } => {
-                let ev = self.eval_expr(id, machine, event, env)?;
-                let event_name = match &ev {
-                    PValue::EventId(name) => name.clone(),
-                    PValue::EnumVal(_, _) => {
-                        // Event reference
-                        if let Expr::Iden(name, _) = event {
-                            name.clone()
-                        } else {
-                            return Err(CheckError {
-                                message: "invalid event in raise".to_string(),
-                            });
-                        }
-                    }
-                    _ => {
-                        if let Expr::Iden(name, _) = event {
-                            name.clone()
-                        } else if let Expr::HaltEvent(_) = event {
-                            "halt".to_string()
-                        } else {
-                            return Err(CheckError {
-                                message: format!("invalid event in raise: {ev}"),
-                            });
-                        }
-                    }
-                };
-                let payload = if !args.is_empty() {
-                    let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.eval_expr(id, machine, a, env)?);
-                    }
-                    if vals.len() == 1 {
-                        Some(vals.into_iter().next().unwrap())
-                    } else {
-                        Some(PValue::Tuple(vals))
-                    }
-                } else {
-                    None
-                };
-
-                // Announce to monitors
-                self.announce_event(&event_name, &payload)?;
-
-                Ok(HandlerOutcome::Raised(event_name, payload))
+                let event = self.eval_event(f, event)?;
+                let payload = self.eval_payload(f, args)?;
+                Err(Interrupt::Raise(event, payload))
             }
             Stmt::Send {
                 target,
@@ -1564,1040 +1081,830 @@ impl Runtime {
                 args,
                 ..
             } => {
-                let target_val = self.eval_expr(id, machine, target, env)?;
-                let ev = self.eval_expr(id, machine, event, env)?;
-                let target_id = target_val.as_machine_ref().ok_or_else(|| CheckError {
-                    message: format!("send target is not a machine: {target_val}"),
-                })?;
-                let event_name = match &ev {
-                    PValue::EventId(name) => name.clone(),
-                    _ => {
-                        if let Expr::Iden(name, _) = event {
-                            name.clone()
-                        } else if let Expr::HaltEvent(_) = event {
-                            "halt".to_string()
-                        } else {
-                            return Err(CheckError {
-                                message: format!("invalid event in send: {ev}"),
-                            });
-                        }
-                    }
+                let target = match self.eval(f, target)? {
+                    PValue::MachineRef(id) if id < self.instances.len() => id,
+                    PValue::Null => return bug("send to a null machine"),
+                    other => return bug(format!("send target {other} is not a machine")),
                 };
-                let payload = if !args.is_empty() {
-                    let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.eval_expr(id, machine, a, env)?);
-                    }
-                    if vals.len() == 1 {
-                        Some(vals.into_iter().next().unwrap())
-                    } else {
-                        Some(PValue::Tuple(vals))
-                    }
-                } else {
-                    None
-                };
-
-                // Announce to spec monitors (monitors see all sent events)
-                self.announce_event(&event_name, &payload)?;
-
-                // Enqueue on target
-                if target_id < self.instances.len() && !self.instances[target_id].halted {
-                    debug!(
-                        "send {} -> {}[{}] event={}",
-                        self.instances[id].machine_name,
-                        self.instances[target_id].machine_name,
-                        target_id,
-                        event_name
-                    );
-                    self.tracer.record(
-                        super::trace::TraceKind::SendEvent,
-                        &self.instances[id].machine_name,
-                        id,
-                        &self.instances[id].current_state,
-                        format!(
-                            "{} -> {}#{}",
-                            event_name, self.instances[target_id].machine_name, target_id
-                        ),
-                    );
-                    self.instances[target_id]
-                        .event_queue
-                        .push_back((event_name, payload));
-
-                    // Simulate C# P runtime's scheduling points during sends.
-                    // Only yield during exit handlers (where sends interleave with
-                    // other machines), and only when the target had exactly 1 event
-                    // (the one just sent) — meaning the target was idle.
-                    if self.send_yields
-                        && self.in_exit_handler
-                        && !self.in_send_yield
-                        && target_id != id
-                        && !self.instances[target_id].is_spec
-                        && self.instances[target_id].event_queue.len() == 1
-                    {
-                        self.in_send_yield = true;
-                        for _ in 0..100 {
-                            if self.instances[target_id].halted {
-                                break;
-                            }
-                            let had_events = !self.instances[target_id].event_queue.is_empty();
-                            let had_null = self.has_null_handler(target_id);
-                            if !had_events && !had_null {
-                                break;
-                            }
-                            self.step_machine(target_id)?;
-                            if !had_events && had_null {
-                                break;
-                            }
-                        }
-                        self.in_send_yield = false;
-                    }
-                }
-                Ok(HandlerOutcome::Normal)
+                let event = self.eval_event(f, event)?;
+                let payload = self.eval_payload(f, args)?;
+                self.scheduling_point(f.id)?;
+                self.send(f.id, target, event, payload)?;
+                Ok(Flow::Normal)
             }
             Stmt::Announce { event, args, .. } => {
-                let ev = self.eval_expr(id, machine, event, env)?;
-                let event_name = match &ev {
-                    PValue::EventId(name) => name.clone(),
-                    _ => {
-                        if let Expr::Iden(name, _) = event {
-                            name.clone()
-                        } else {
-                            format!("{ev}")
-                        }
-                    }
-                };
-                let payload = if !args.is_empty() {
-                    let mut vals = Vec::new();
-                    for a in args {
-                        vals.push(self.eval_expr(id, machine, a, env)?);
-                    }
-                    if vals.len() == 1 {
-                        Some(vals.into_iter().next().unwrap())
-                    } else {
-                        Some(PValue::Tuple(vals))
-                    }
-                } else {
-                    None
-                };
-                self.announce_event_explicit(&event_name, &payload)?;
-                Ok(HandlerOutcome::Normal)
+                let event = self.eval_event(f, event)?;
+                let payload = self.eval_payload(f, args)?;
+                let inst = &self.instances[f.id];
+                self.tracer.record(
+                    TraceKind::AnnounceEvent,
+                    &inst.machine,
+                    f.id,
+                    &inst.state,
+                    event.clone(),
+                );
+                self.notify_monitors(&event, &payload)?;
+                Ok(Flow::Normal)
             }
             Stmt::Goto { state, payload, .. } => {
-                let p = if !payload.is_empty() {
-                    let mut vals = Vec::new();
-                    for a in payload {
-                        vals.push(self.eval_expr(id, machine, a, env)?);
-                    }
-                    if vals.len() == 1 {
-                        Some(vals.into_iter().next().unwrap())
-                    } else {
-                        Some(PValue::Tuple(vals))
-                    }
-                } else {
-                    None
-                };
-                Ok(HandlerOutcome::GotoState(state.clone(), p))
+                let payload = self.eval_payload(f, payload)?;
+                Err(Interrupt::Goto(state.clone(), payload))
             }
-            Stmt::Receive { cases, .. } => {
-                // Block until a matching event arrives.
-                // Process other machines while waiting.
-                for _ in 0..self.max_steps {
-                    // Check for halt event in queue — halt takes priority
-                    if let Some(halt_pos) = self.instances[id]
-                        .event_queue
-                        .iter()
-                        .position(|(ev, _)| ev == "halt")
-                    {
-                        self.instances[id].event_queue.remove(halt_pos);
-                        self.instances[id].halted = true;
-                        return Ok(HandlerOutcome::Normal);
-                    }
-
-                    // Check queue for matching event
-                    let queue = &self.instances[id].event_queue;
-                    let mut found = None;
-                    for (qi, (ev, _)) in queue.iter().enumerate() {
-                        for case in cases {
-                            if case.events.contains(ev) {
-                                found = Some((qi, case.clone()));
-                                break;
-                            }
-                        }
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-
-                    if let Some((qi, case)) = found {
-                        let (_ev_name, ev_payload) =
-                            self.instances[id].event_queue.remove(qi).unwrap();
-                        if let Some(param) = &case.handler.param {
-                            env.insert(param.name.clone(), ev_payload.unwrap_or(PValue::Null));
-                        }
-                        return self.exec_body(id, machine, &case.handler.body, env);
-                    }
-
-                    // No matching event — step other machines
-                    let other_enabled: Vec<usize> = self
-                        .instances
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, inst)| {
-                            *i != id
-                                && !inst.halted
-                                && !inst.event_queue.is_empty()
-                                && !inst.is_spec
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-
-                    if other_enabled.is_empty() {
-                        // Nobody else can run — give up to avoid deadlock
-                        break;
-                    }
-
-                    // Step a random other machine
-                    let other_id = if other_enabled.len() == 1 {
-                        other_enabled[0]
-                    } else {
-                        other_enabled[self.rng.random_range(0..other_enabled.len())]
-                    };
-                    self.step_machine(other_id)?;
-                    self.steps += 1;
-                    if self.steps >= self.max_steps {
-                        break;
-                    }
-                }
-                Ok(HandlerOutcome::Normal)
-            }
-            Stmt::NoStmt(_) => Ok(HandlerOutcome::Normal),
+            Stmt::Receive { cases, .. } => self.receive(f, cases),
+            Stmt::NoStmt(_) => Ok(Flow::Normal),
         }
     }
 
-    /// Check liveness temperature for all spec monitors.
-    /// Called after each scheduling step. If a monitor has been in a hot state
-    /// for too many steps without visiting a cold state, report a violation.
-    fn check_liveness_temperature(&mut self) -> Result<(), CheckError> {
-        for inst in &mut self.instances {
+    fn send(
+        &mut self,
+        sender: usize,
+        target: usize,
+        event: String,
+        payload: Option<PValue>,
+    ) -> Exec<()> {
+        let from = &self.instances[sender];
+        let to = &self.instances[target];
+        debug!(
+            "send {event}: {}#{sender} -> {}#{target}",
+            from.machine, to.machine
+        );
+        self.tracer.record(
+            TraceKind::SendEvent,
+            &from.machine,
+            sender,
+            &from.state,
+            format!("{event} -> {}#{target}", to.machine),
+        );
+        // Monitors observe a send when it happens, whether or not the
+        // target ever handles the event.
+        self.notify_monitors(&event, &payload)?;
+        let to = &mut self.instances[target];
+        if !to.halted {
+            to.queue.push_back((event, payload));
+        }
+        Ok(())
+    }
+
+    /// Delivers an event synchronously to every monitor observing it.
+    fn notify_monitors(&mut self, event: &str, payload: &Option<PValue>) -> Exec<()> {
+        let index = Arc::clone(&self.index);
+        for id in 0..self.instances.len() {
+            let inst = &self.instances[id];
             if !inst.is_spec || inst.halted {
                 continue;
             }
-            // Look up the current state's temperature in the machine declaration
-            // We need to find the state declaration to check its temperature attribute
-        }
-
-        // We need machine declarations to check state temperatures.
-        // Collect spec instance info first, then check against machine declarations.
-        let spec_states: Vec<(usize, String, String)> = self
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, inst)| inst.is_spec && !inst.halted)
-            .map(|(i, inst)| (i, inst.machine_name.clone(), inst.current_state.clone()))
-            .collect();
-
-        for (inst_id, machine_name, state_name) in spec_states {
-            let machine = self.machines.get(&machine_name).unwrap();
-            let state_decl = machine.body.states.iter().find(|s| s.name == state_name);
-
-            if let Some(state) = state_decl {
-                match state.temperature {
-                    Some(Temperature::Hot) => {
-                        self.instances[inst_id].liveness_temperature += 1;
-                        trace!(
-                            "liveness: spec '{}' in hot state '{}', temperature={}",
-                            machine_name, state_name, self.instances[inst_id].liveness_temperature
-                        );
-                        if self.instances[inst_id].liveness_temperature
-                            > self.liveness_temperature_threshold
-                        {
-                            return Err(CheckError {
-                                message: format!(
-                                    "liveness violation: spec '{}' stuck in hot state '{}' \
-                                     (temperature {} exceeded threshold {})",
-                                    machine_name,
-                                    state_name,
-                                    self.instances[inst_id].liveness_temperature,
-                                    self.liveness_temperature_threshold,
-                                ),
-                            });
-                        }
-                    }
-                    Some(Temperature::Cold) => {
-                        // Cold state resets temperature
-                        if self.instances[inst_id].liveness_temperature > 0 {
-                            trace!(
-                                "liveness: spec '{}' reached cold state '{}', temperature reset",
-                                machine_name, state_name
-                            );
-                        }
-                        self.instances[inst_id].liveness_temperature = 0;
-                    }
-                    None => {
-                        // Warm (unmarked) state: temperature stays the same
-                        // No increment, no reset
-                    }
-                }
+            let observes = index
+                .machine(&inst.machine)
+                .and_then(|m| m.observes.as_ref())
+                .is_some_and(|events| {
+                    events.iter().any(|e| {
+                        e == event
+                            || index
+                                .event_sets
+                                .get(e)
+                                .is_some_and(|set| set.iter().any(|x| x == event))
+                    })
+                });
+            if observes {
+                self.in_handler(id, |rt| {
+                    rt.handle_event(id, event.to_string(), payload.clone())
+                })?;
             }
         }
-
         Ok(())
     }
 
-    fn announce_event(
-        &mut self,
-        event_name: &str,
-        payload: &Option<PValue>,
-    ) -> Result<(), CheckError> {
-        self.announce_event_inner(event_name, payload, false)
-    }
-
-    fn announce_event_explicit(
-        &mut self,
-        event_name: &str,
-        payload: &Option<PValue>,
-    ) -> Result<(), CheckError> {
-        // Only log for replay if no specs exist yet
-        self.announce_event_inner(event_name, payload, !self.specs_exist)
-    }
-
-    fn announce_event_inner(
-        &mut self,
-        event_name: &str,
-        payload: &Option<PValue>,
-        explicit: bool,
-    ) -> Result<(), CheckError> {
-        // Deliver event to all spec monitors that observe it
-        let spec_ids: Vec<usize> = self
-            .instances
+    /// Blocks the handler until an event one of the cases waits for is
+    /// queued, letting other machines run meanwhile. As in upstream P, a
+    /// `receive` also takes `halt`; without a case for it, the machine halts
+    /// once the handler ends.
+    fn receive(&mut self, f: &mut Frame, cases: &[RecvCase]) -> Exec<Flow> {
+        let id = f.id;
+        let events: Vec<String> = cases
             .iter()
-            .enumerate()
-            .filter(|(_, inst)| inst.is_spec && !inst.halted)
-            .map(|(i, _)| i)
+            .flat_map(|c| c.events.iter().cloned())
             .collect();
-
-        // Log explicit announces that had zero recipients (for replay after spec creation)
-        if explicit && spec_ids.is_empty() {
-            self.event_log
-                .push((event_name.to_string(), payload.clone()));
-        }
-
-        for spec_id in spec_ids {
-            let machine_name = self.instances[spec_id].machine_name.clone();
-            let machine = self.machines.get(&machine_name).unwrap().clone();
-
-            // Check if this spec observes this event
-            if let Some(observes) = &machine.observes
-                && !observes.contains(&event_name.to_string())
+        loop {
+            let queue = &mut self.instances[id].queue;
+            if let Some((event, payload)) = queue
+                .iter()
+                .position(|(e, _)| receives(&events, e))
+                .and_then(|pos| queue.remove(pos))
             {
+                let inst = &self.instances[id];
+                self.tracer.record(
+                    TraceKind::ReceiveEvent,
+                    &inst.machine,
+                    id,
+                    &inst.state,
+                    event.clone(),
+                );
+                return match cases.iter().find(|c| c.events.contains(&event)) {
+                    Some(case) => self.run_receive_case(f, &case.handler, payload),
+                    None => {
+                        self.instances[id].halt_pending = true;
+                        Ok(Flow::Normal)
+                    }
+                };
+            }
+
+            let others = self.enabled_machines();
+            if others.is_empty() {
+                return Err(self.stuck_in_receive(id, &events));
+            }
+            let next = self.choose_machine(&others);
+            self.instances[id].awaiting = Some(events.clone());
+            let step = self
+                .count_step()
+                .and_then(|()| self.in_handler(next, |rt| rt.step_machine(next)));
+            self.instances[id].awaiting = None;
+            step?;
+        }
+    }
+
+    /// Nothing can run while `id` waits in a `receive`. That is a deadlock
+    /// unless a machine whose handler is suspended further down the stack
+    /// could continue: upstream P would run it, but here it has to wait for
+    /// the handlers above it, so the run ends without a verdict.
+    fn stuck_in_receive(&self, id: usize, events: &[String]) -> Interrupt {
+        let mut waiting = Vec::new();
+        for &m in &self.running {
+            let inst = &self.instances[m];
+            if inst.is_spec {
                 continue;
             }
-
-            // Skip if this event was already delivered via replay
-            let key = (spec_id, event_name.to_string());
-            if self.delivered_to_specs.remove(&key) {
-                continue;
+            let awaited = if m == id {
+                Some(events)
+            } else {
+                inst.awaiting.as_deref()
+            };
+            match awaited {
+                Some(awaited) if !inst.queue.iter().any(|(e, _)| receives(awaited, e)) => {
+                    waiting.push(format!(
+                        "{}#{m} waits to receive {}",
+                        inst.machine,
+                        awaited.join(" or ")
+                    ));
+                }
+                // Suspended at a send or `new`, or its event has arrived.
+                _ => return Interrupt::Abort,
             }
-
-            // Enqueue the event on the spec monitor
-            self.instances[spec_id]
-                .event_queue
-                .push_back((event_name.to_string(), payload.clone()));
-
-            // Process immediately (monitors are synchronous)
-            self.step_machine(spec_id)?;
         }
-        Ok(())
+        Interrupt::Bug(
+            TraceKind::Error,
+            format!(
+                "deadlock: {}, and no other machine can run",
+                waiting.join(", ")
+            ),
+        )
     }
 
-    // ---- Expression evaluation ----
-
-    fn eval_expr(
+    /// Runs a receive case in the enclosing handler's scope, with the case's
+    /// own parameter and locals added for its duration.
+    fn run_receive_case(
         &mut self,
-        id: usize,
-        machine: &MachineDecl,
-        expr: &Expr,
-        env: &mut HashMap<String, PValue>,
-    ) -> Result<PValue, CheckError> {
-        match expr {
-            Expr::IntLit(v, _) => Ok(PValue::Int(*v)),
-            Expr::FloatLit(v, _) => Ok(PValue::Float(OrderedFloat(*v))),
-            Expr::BoolLit(v, _) => Ok(PValue::Bool(*v)),
-            Expr::StringLit(s, _) => Ok(PValue::String(s.clone())),
-            Expr::NullLit(_) => Ok(PValue::Null),
-            Expr::This(_) => Ok(PValue::MachineRef(id)),
-            Expr::HaltEvent(_) => Ok(PValue::EventId("halt".to_string())),
-            Expr::Nondet(_) => {
-                let val = if let Some(ref sched) = self.replay_schedule {
-                    // Replay mode
-                    let pos = self.replay_nondet_pos;
-                    self.replay_nondet_pos += 1;
-                    if pos < sched.nondet_choices.len() {
-                        sched.nondet_choices[pos]
-                    } else {
-                        false
-                    }
-                } else if let Some(dfs) = &mut self.dfs_scheduler {
-                    dfs.get_next_boolean_choice().unwrap_or(false)
-                } else {
-                    match self.nondet_bias {
-                        Some(b) => b,
-                        None => self.rng.random_bool(0.5),
-                    }
-                };
-                self.nondet_log.push(val);
-                Ok(PValue::Bool(val))
-            }
-            Expr::FairNondet(_) => {
-                let val = if let Some(ref sched) = self.replay_schedule {
-                    let pos = self.replay_nondet_pos;
-                    self.replay_nondet_pos += 1;
-                    if pos < sched.nondet_choices.len() {
-                        sched.nondet_choices[pos]
-                    } else {
-                        false
-                    }
-                } else {
-                    self.fair_nondet_counter += 1;
-                    self.fair_nondet_counter.is_multiple_of(2)
-                };
-                self.nondet_log.push(val);
-                Ok(PValue::Bool(val))
-            }
-
-            Expr::Iden(name, _) => {
-                // Check locals/env first
-                if let Some(val) = env.get(name) {
-                    return Ok(val.clone());
-                }
-                // Check global params
-                if let Some(val) = self.global_params.get(name) {
-                    return Ok(val.clone());
-                }
-                // Check enum elements
-                if let Some(enum_name) = self.enum_elements.get(name) {
-                    return Ok(PValue::EnumVal(enum_name.clone(), name.clone()));
-                }
-                // Check events
-                if self.events.contains_key(name) {
-                    return Ok(PValue::EventId(name.clone()));
-                }
-                Ok(PValue::Null)
-            }
-
-            Expr::UnnamedTuple(fields, _) => {
-                let vals: Result<Vec<_>, _> = fields
-                    .iter()
-                    .map(|f| self.eval_expr(id, machine, f, env))
-                    .collect();
-                Ok(PValue::Tuple(vals?))
-            }
-            Expr::NamedTuple(fields, _) => {
-                let vals: Result<Vec<_>, _> = fields
-                    .iter()
-                    .map(|(n, f)| self.eval_expr(id, machine, f, env).map(|v| (n.clone(), v)))
-                    .collect();
-                Ok(PValue::NamedTuple(vals?))
-            }
-
-            Expr::NamedTupleAccess(base, field, _) => {
-                let val = self.eval_expr(id, machine, base, env)?;
-                match val {
-                    PValue::NamedTuple(fields) => Ok(fields
-                        .iter()
-                        .find(|(n, _)| n == field)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or(PValue::Null)),
-                    _ => Ok(PValue::Null),
-                }
-            }
-            Expr::TupleAccess(base, idx, _) => {
-                let val = self.eval_expr(id, machine, base, env)?;
-                match val {
-                    PValue::Tuple(fields) => Ok(fields.get(*idx).cloned().unwrap_or(PValue::Null)),
-                    _ => Ok(PValue::Null),
-                }
-            }
-            Expr::SeqMapAccess(base, index, _) => {
-                let base_val = self.eval_expr(id, machine, base, env)?;
-                let idx_val = self.eval_expr(id, machine, index, env)?;
-                match base_val {
-                    PValue::Seq(seq) => {
-                        let i = idx_val.as_int().unwrap_or(0) as usize;
-                        if i >= seq.len() {
-                            return Err(CheckError {
-                                message: format!(
-                                    "index out of bounds: accessing index {i} in sequence of size {}",
-                                    seq.len()
-                                ),
-                            });
-                        }
-                        Ok(seq[i].clone())
-                    }
-                    PValue::Set(set) => {
-                        let i = idx_val.as_int().unwrap_or(0) as usize;
-                        if i >= set.len() {
-                            return Err(CheckError {
-                                message: format!(
-                                    "index out of bounds: accessing index {i} in set of size {}",
-                                    set.len()
-                                ),
-                            });
-                        }
-                        Ok(set[i].clone())
-                    }
-                    PValue::Map(map) => match map.get(&idx_val) {
-                        Some(val) => Ok(val.clone()),
-                        None => Err(CheckError {
-                            message: format!("key not found in map: {idx_val}"),
-                        }),
-                    },
-                    _ => Ok(PValue::Null),
-                }
-            }
-
-            Expr::Keys(base, _) => {
-                let val = self.eval_expr(id, machine, base, env)?;
-                match val {
-                    PValue::Map(m) => Ok(PValue::Seq(m.keys().cloned().collect())),
-                    _ => Ok(PValue::Seq(Vec::new())),
-                }
-            }
-            Expr::Values(base, _) => {
-                let val = self.eval_expr(id, machine, base, env)?;
-                match val {
-                    PValue::Map(m) => Ok(PValue::Seq(m.values().cloned().collect())),
-                    _ => Ok(PValue::Seq(Vec::new())),
-                }
-            }
-            Expr::Sizeof(base, _) => {
-                let val = self.eval_expr(id, machine, base, env)?;
-                let sz = match &val {
-                    PValue::Seq(s) => s.len(),
-                    PValue::Set(s) => s.len(),
-                    PValue::Map(m) => m.len(),
-                    _ => 0,
-                };
-                Ok(PValue::Int(sz as i64))
-            }
-            Expr::Default(ty, _) => Ok(self.default_value_for_type(ty)),
-
-            Expr::New(interface, args, _) => {
-                let mut arg_vals = Vec::new();
-                for a in args {
-                    arg_vals.push(self.eval_expr(id, machine, a, env)?);
-                }
-                let payload = match arg_vals.len() {
-                    0 => None,
-                    1 => Some(arg_vals.into_iter().next().unwrap()),
-                    _ => Some(PValue::Tuple(arg_vals)),
-                };
-                let new_id = self.create_machine(interface, payload)?;
-                Ok(PValue::MachineRef(new_id))
-            }
-
-            Expr::FunCall(name, args, _) => {
-                let mut arg_vals = Vec::new();
-                for a in args {
-                    arg_vals.push(self.eval_expr(id, machine, a, env)?);
-                }
-                self.sync_env_to_fields(id, env);
-                let result = self.call_function(id, machine, name, &arg_vals)?;
-                // Re-sync fields to env
-                for (fname, fval) in &self.instances[id].fields {
-                    if env.contains_key(fname) {
-                        env.insert(fname.clone(), fval.clone());
-                    }
-                }
-                match result {
-                    HandlerOutcome::Return(Some(val)) => Ok(val),
-                    _ => Ok(PValue::Null),
-                }
-            }
-
-            Expr::Neg(inner, _) => {
-                let val = self.eval_expr(id, machine, inner, env)?;
-                match val {
-                    PValue::Int(i) => Ok(PValue::Int(-i)),
-                    PValue::Float(f) => Ok(PValue::Float(OrderedFloat(-f.0))),
-                    _ => Ok(PValue::Int(0)),
-                }
-            }
-            Expr::Not(inner, _) => {
-                let val = self.eval_expr(id, machine, inner, env)?;
-                Ok(PValue::Bool(!val.to_bool()))
-            }
-
-            Expr::BinOp(op, lhs, rhs, _) => {
-                // Short-circuit for && and ||
-                if *op == BinOp::And {
-                    let l = self.eval_expr(id, machine, lhs, env)?;
-                    if !l.to_bool() {
-                        return Ok(PValue::Bool(false));
-                    }
-                    let r = self.eval_expr(id, machine, rhs, env)?;
-                    return Ok(PValue::Bool(r.to_bool()));
-                }
-                if *op == BinOp::Or {
-                    let l = self.eval_expr(id, machine, lhs, env)?;
-                    if l.to_bool() {
-                        return Ok(PValue::Bool(true));
-                    }
-                    let r = self.eval_expr(id, machine, rhs, env)?;
-                    return Ok(PValue::Bool(r.to_bool()));
-                }
-
-                let l = self.eval_expr(id, machine, lhs, env)?;
-                let r = self.eval_expr(id, machine, rhs, env)?;
-                self.eval_binop(*op, &l, &r)
-            }
-
-            Expr::Cast(inner, ty, _) => {
-                let val = self.eval_expr(id, machine, inner, env)?;
-                let target_name = match ty {
-                    PType::Named(n) => Some(n.as_str()),
-                    _ => None,
-                };
-                match val {
-                    PValue::Int(i) => {
-                        // int to float coercion
-                        match ty {
-                            PType::Float => Ok(PValue::Float(OrderedFloat(i as f64))),
-                            _ => Ok(PValue::Int(i)),
-                        }
-                    }
-                    PValue::Float(f) => Ok(PValue::Int(f.0 as i64)),
-                    PValue::EnumVal(_, ref elem) => {
-                        // Check if casting to int
-                        if matches!(ty, PType::Int) {
-                            if let Some(val) = self.enum_values.get(elem) {
-                                return Ok(PValue::Int(*val));
-                            }
-                            if let Some(enum_name) = self.enum_elements.get(elem)
-                                && let Some(elems) = self.enums.get(enum_name)
-                            {
-                                let idx = elems.iter().position(|e| e == elem).unwrap_or(0);
-                                return Ok(PValue::Int(idx as i64));
-                            }
-                        }
-                        Ok(val)
-                    }
-                    PValue::MachineRef(_) => Ok(val), // machine cast is always ok
-                    PValue::Null => {
-                        // Null can be cast to machine, event, any — but not to tuples or primitives
-                        match ty {
-                            PType::Machine | PType::Event | PType::Any | PType::Named(_) => Ok(val),
-                            PType::Tuple(_)
-                            | PType::NamedTuple(_)
-                            | PType::Seq(_)
-                            | PType::Set(_)
-                            | PType::Map(_, _) => Err(CheckError {
-                                message: "invalid cast: cannot cast null to concrete type"
-                                    .to_string(),
-                            }),
-                            _ => Ok(val),
-                        }
-                    }
-                    // For 'as' casts on non-primitive values: runtime type check
-                    ref other => {
-                        // If casting to an enum type, check the value is actually that enum
-                        if let Some(tname) = target_name
-                            && self.enums.contains_key(tname)
-                        {
-                            // Value must be an enum of the target type
-                            if let PValue::EnumVal(ename, _) = other {
-                                if ename != tname {
-                                    return Err(CheckError {
-                                        message: format!(
-                                            "invalid cast: value of type {ename} cannot be cast to {tname}"
-                                        ),
-                                    });
-                                }
-                            } else {
-                                return Err(CheckError {
-                                    message: format!(
-                                        "invalid cast: cannot cast {other} to enum type {tname}"
-                                    ),
-                                });
-                            }
-                        }
-                        Ok(val)
-                    }
-                }
-            }
-
-            Expr::Choose(arg, _) => {
-                if let Some(a) = arg {
-                    let val = self.eval_expr(id, machine, a, env)?;
-                    match val {
-                        PValue::Int(n) => {
-                            if n <= 0 {
-                                return Ok(PValue::Int(0));
-                            }
-                            if n > 10000 {
-                                return Err(CheckError {
-                                    message: format!(
-                                        "choose: argument {n} exceeds maximum of 10000"
-                                    ),
-                                });
-                            }
-                            if let Some(dfs) = &mut self.dfs_scheduler {
-                                Ok(PValue::Int(dfs.get_next_integer_choice(n).unwrap_or(0)))
-                            } else {
-                                Ok(PValue::Int(self.rng.random_range(0..n)))
-                            }
-                        }
-                        PValue::Seq(s) if !s.is_empty() => {
-                            if s.len() > 10000 {
-                                return Err(CheckError {
-                                    message: format!(
-                                        "choose: collection size {} exceeds maximum of 10000",
-                                        s.len()
-                                    ),
-                                });
-                            }
-                            let idx = if let Some(dfs) = &mut self.dfs_scheduler {
-                                dfs.get_next_integer_choice(s.len() as i64).unwrap_or(0) as usize
-                            } else {
-                                self.rng.random_range(0..s.len())
-                            };
-                            Ok(s[idx].clone())
-                        }
-                        PValue::Set(s) if !s.is_empty() => {
-                            if s.len() > 10000 {
-                                return Err(CheckError {
-                                    message: format!(
-                                        "choose: collection size {} exceeds maximum of 10000",
-                                        s.len()
-                                    ),
-                                });
-                            }
-                            let idx = if let Some(dfs) = &mut self.dfs_scheduler {
-                                dfs.get_next_integer_choice(s.len() as i64).unwrap_or(0) as usize
-                            } else {
-                                self.rng.random_range(0..s.len())
-                            };
-                            Ok(s[idx].clone())
-                        }
-                        PValue::Map(m) if !m.is_empty() => {
-                            if m.len() > 10000 {
-                                return Err(CheckError {
-                                    message: format!(
-                                        "choose: collection size {} exceeds maximum of 10000",
-                                        m.len()
-                                    ),
-                                });
-                            }
-                            let keys: Vec<_> = m.keys().collect();
-                            let idx = if let Some(dfs) = &mut self.dfs_scheduler {
-                                dfs.get_next_integer_choice(keys.len() as i64).unwrap_or(0) as usize
-                            } else {
-                                self.rng.random_range(0..keys.len())
-                            };
-                            Ok(keys[idx].clone())
-                        }
-                        PValue::Seq(s) if s.is_empty() => Err(CheckError {
-                            message: "choose: cannot choose from empty sequence".to_string(),
-                        }),
-                        PValue::Set(s) if s.is_empty() => Err(CheckError {
-                            message: "choose: cannot choose from empty set".to_string(),
-                        }),
-                        PValue::Map(m) if m.is_empty() => Err(CheckError {
-                            message: "choose: cannot choose from empty map".to_string(),
-                        }),
-                        _ => Ok(PValue::Null),
-                    }
-                } else {
-                    Ok(PValue::Bool(self.rng.random_bool(0.5)))
-                }
-            }
-
-            Expr::FormatString(fmt, args, _) => {
-                let mut arg_vals = Vec::new();
-                for a in args {
-                    arg_vals.push(self.eval_expr(id, machine, a, env)?);
-                }
-                let mut result = fmt.clone();
-                for (i, val) in arg_vals.iter().enumerate() {
-                    result = result.replace(&format!("{{{i}}}"), &format!("{val}"));
-                }
-                Ok(PValue::String(result))
-            }
-
-            Expr::Paren(inner, _) => self.eval_expr(id, machine, inner, env),
+        f: &mut Frame,
+        handler: &AnonEventHandler,
+        payload: Option<PValue>,
+    ) -> Exec<Flow> {
+        let mut added: Vec<String> = Vec::new();
+        if let Some(param) = &handler.param {
+            added.push(param.name.clone());
         }
+        added.extend(
+            handler
+                .body
+                .var_decls
+                .iter()
+                .flat_map(|v| v.names.iter().cloned()),
+        );
+        let saved: Vec<(String, Option<PValue>)> = added
+            .iter()
+            .map(|name| (name.clone(), f.locals.remove(name)))
+            .collect();
+        if let Some(param) = &handler.param {
+            f.locals
+                .insert(param.name.clone(), payload.unwrap_or(PValue::Null));
+        }
+        let result = self.exec_function_body(f, &handler.body);
+        for (name, value) in saved {
+            match value {
+                Some(v) => f.locals.insert(name, v),
+                None => f.locals.remove(&name),
+            };
+        }
+        result
     }
 
-    fn eval_binop(&self, op: BinOp, l: &PValue, r: &PValue) -> Result<PValue, CheckError> {
-        match op {
-            BinOp::Add => match (l, r) {
-                (PValue::Int(a), PValue::Int(b)) => Ok(PValue::Int(a + b)),
-                (PValue::Float(a), PValue::Float(b)) => Ok(PValue::Float(OrderedFloat(a.0 + b.0))),
-                (PValue::String(a), PValue::String(b)) => Ok(PValue::String(format!("{a}{b}"))),
-                _ => Ok(PValue::Int(0)),
-            },
-            BinOp::Sub => match (l, r) {
-                (PValue::Int(a), PValue::Int(b)) => Ok(PValue::Int(a - b)),
-                (PValue::Float(a), PValue::Float(b)) => Ok(PValue::Float(OrderedFloat(a.0 - b.0))),
-                _ => Ok(PValue::Int(0)),
-            },
-            BinOp::Mul => match (l, r) {
-                (PValue::Int(a), PValue::Int(b)) => Ok(PValue::Int(a * b)),
-                (PValue::Float(a), PValue::Float(b)) => Ok(PValue::Float(OrderedFloat(a.0 * b.0))),
-                _ => Ok(PValue::Int(0)),
-            },
-            BinOp::Div => match (l, r) {
-                (PValue::Int(a), PValue::Int(b)) if *b != 0 => Ok(PValue::Int(a / b)),
-                (PValue::Float(a), PValue::Float(b)) => Ok(PValue::Float(OrderedFloat(a.0 / b.0))),
-                _ => Ok(PValue::Int(0)),
-            },
-            BinOp::Mod => match (l, r) {
-                (PValue::Int(a), PValue::Int(b)) if *b != 0 => Ok(PValue::Int(a % b)),
-                (PValue::Float(a), PValue::Float(b)) if b.0 != 0.0 => {
-                    Ok(PValue::Float(OrderedFloat(a.0 % b.0)))
-                }
-                _ => Ok(PValue::Int(0)),
-            },
-            BinOp::Eq => Ok(PValue::Bool(l == r)),
-            BinOp::Ne => Ok(PValue::Bool(l != r)),
-            BinOp::Lt => Ok(PValue::Bool(l < r)),
-            BinOp::Gt => Ok(PValue::Bool(l > r)),
-            BinOp::Le => Ok(PValue::Bool(l <= r)),
-            BinOp::Ge => Ok(PValue::Bool(l >= r)),
-            BinOp::And => Ok(PValue::Bool(l.to_bool() && r.to_bool())),
-            BinOp::Or => Ok(PValue::Bool(l.to_bool() || r.to_bool())),
-            BinOp::In => {
-                let contained = match r {
-                    PValue::Map(m) => m.contains_key(l),
-                    PValue::Seq(s) => s.contains(l),
-                    PValue::Set(s) => s.contains(l),
-                    _ => false,
-                };
-                Ok(PValue::Bool(contained))
-            }
-        }
-    }
-
-    // ---- LValue operations ----
-
-    fn set_lvalue(
+    /// `new` in `creator`'s handler.
+    fn new_machine(
         &mut self,
-        id: usize,
-        lv: &LValue,
-        val: PValue,
-        env: &mut HashMap<String, PValue>,
-    ) -> Result<(), CheckError> {
-        match lv {
-            LValue::Var(name, _) => {
-                if env.contains_key(name) {
-                    env.insert(name.clone(), val);
-                } else {
-                    self.instances[id].fields.insert(name.clone(), val);
-                }
-                Ok(())
-            }
+        creator: usize,
+        interface: &str,
+        payload: Option<PValue>,
+    ) -> Exec<usize> {
+        self.scheduling_point(creator)?;
+        self.create_instance(interface, false, payload)
+    }
+
+    // ---- Variables ----
+
+    fn read_var(&self, f: &Frame, name: &str) -> Exec<PValue> {
+        if let Some(v) = f.locals.get(name) {
+            return Ok(v.clone());
+        }
+        if f.fields
+            && let Some(v) = self.instances[f.id].fields.get(name)
+        {
+            return Ok(v.clone());
+        }
+        if let Some(v) = self.globals.get(name) {
+            return Ok(v.clone());
+        }
+        if let Some(enum_name) = self.index.enum_elements.get(name) {
+            return Ok(PValue::EnumVal(enum_name.clone(), name.to_string()));
+        }
+        if self.index.events.contains_key(name) || name == "halt" {
+            return Ok(PValue::EventId(name.to_string()));
+        }
+        bug(format!("unknown identifier '{name}'"))
+    }
+
+    fn set_var(&mut self, f: &mut Frame, name: &str, value: PValue) -> Exec<()> {
+        if let Some(slot) = f.locals.get_mut(name) {
+            *slot = value;
+            return Ok(());
+        }
+        if f.fields
+            && let Some(slot) = self.instances[f.id].fields.get_mut(name)
+        {
+            *slot = value;
+            return Ok(());
+        }
+        bug(format!("cannot assign to unknown variable '{name}'"))
+    }
+
+    fn assign(&mut self, f: &mut Frame, lvalue: &LValue, value: PValue) -> Exec<()> {
+        match lvalue {
+            LValue::Var(name, _) => self.set_var(f, name, value),
             LValue::NamedTupleField(base, field, _) => {
-                let mut parent = self.read_lvalue(id, base, env);
-                if let PValue::NamedTuple(ref mut fields) = parent
-                    && let Some((_, v)) = fields.iter_mut().find(|(n, _)| n == field)
-                {
-                    *v = val;
+                let mut parent = self.read_lvalue(f, base)?;
+                match &mut parent {
+                    PValue::NamedTuple(fields) => match fields.iter_mut().find(|(n, _)| n == field)
+                    {
+                        Some((_, slot)) => *slot = value,
+                        None => return bug(format!("named tuple has no field '{field}'")),
+                    },
+                    other => return bug(format!("cannot set field '{field}' of {other}")),
                 }
-                self.set_lvalue(id, base, parent, env)
+                self.assign(f, base, parent)
             }
             LValue::TupleField(base, idx, _) => {
-                let mut parent = self.read_lvalue(id, base, env);
-                if let PValue::Tuple(ref mut fields) = parent
-                    && *idx < fields.len()
-                {
-                    fields[*idx] = val;
+                let mut parent = self.read_lvalue(f, base)?;
+                match &mut parent {
+                    PValue::Tuple(fields) if *idx < fields.len() => fields[*idx] = value,
+                    other => return bug(format!("cannot set element {idx} of {other}")),
                 }
-                self.set_lvalue(id, base, parent, env)
+                self.assign(f, base, parent)
             }
-            LValue::Index(base, index_expr, _) => {
-                let machine = self
-                    .machines
-                    .get(&self.instances[id].machine_name)
-                    .unwrap()
-                    .clone();
-                let idx = self.eval_expr(id, &machine, index_expr, env)?;
-                let mut parent = self.read_lvalue(id, base, env);
+            LValue::Index(base, index, _) => {
+                let key = self.eval(f, index)?;
+                let mut parent = self.read_lvalue(f, base)?;
                 match &mut parent {
                     PValue::Seq(seq) => {
-                        let i = idx.as_int().unwrap_or(0) as usize;
-                        if i >= seq.len() {
-                            return Err(CheckError {
-                                message: format!(
-                                    "index out of bounds: assigning index {i} in sequence of size {}",
-                                    seq.len()
-                                ),
-                            });
-                        }
-                        seq[i] = val;
+                        let i = seq_index(&key, seq.len(), "assign in")?;
+                        seq[i] = value;
                     }
                     PValue::Map(map) => {
-                        map.insert(idx, val);
+                        map.insert(key, value);
                     }
-                    _ => {}
+                    other => return bug(format!("cannot index into {other}")),
                 }
-                self.set_lvalue(id, base, parent, env)
+                self.assign(f, base, parent)
             }
         }
     }
 
-    /// Read the current value at an lvalue position.
-    fn read_lvalue(&mut self, id: usize, lv: &LValue, env: &HashMap<String, PValue>) -> PValue {
-        match lv {
-            LValue::Var(name, _) => env
-                .get(name)
-                .or_else(|| self.instances[id].fields.get(name))
-                .cloned()
-                .unwrap_or(PValue::Null),
+    fn read_lvalue(&mut self, f: &mut Frame, lvalue: &LValue) -> Exec<PValue> {
+        match lvalue {
+            LValue::Var(name, _) => self.read_var(f, name),
             LValue::NamedTupleField(base, field, _) => {
-                let base_val = self.read_lvalue(id, base, env);
-                match base_val {
-                    PValue::NamedTuple(fields) => fields
-                        .iter()
-                        .find(|(n, _)| n == field)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or(PValue::Null),
-                    _ => PValue::Null,
-                }
+                let parent = self.read_lvalue(f, base)?;
+                named_field(parent, field)
             }
             LValue::TupleField(base, idx, _) => {
-                let base_val = self.read_lvalue(id, base, env);
-                match base_val {
-                    PValue::Tuple(fields) => fields.get(*idx).cloned().unwrap_or(PValue::Null),
-                    _ => PValue::Null,
-                }
+                let parent = self.read_lvalue(f, base)?;
+                tuple_element(parent, *idx)
             }
-            LValue::Index(base, index_expr, _) => {
-                let base_val = self.read_lvalue(id, base, env);
-                let machine = self
-                    .machines
-                    .get(&self.instances[id].machine_name)
-                    .unwrap()
-                    .clone();
-                // Need a mutable env clone for eval_expr
-                let mut env_clone = env.clone();
-                let idx = self
-                    .eval_expr(id, &machine, index_expr, &mut env_clone)
-                    .unwrap_or(PValue::Int(0));
-                match base_val {
-                    PValue::Seq(seq) => {
-                        let i = idx.as_int().unwrap_or(0) as usize;
-                        seq.get(i).cloned().unwrap_or(PValue::Null)
-                    }
-                    PValue::Map(map) => map.get(&idx).cloned().unwrap_or(PValue::Null),
-                    PValue::Set(set) => {
-                        let i = idx.as_int().unwrap_or(0) as usize;
-                        set.get(i).cloned().unwrap_or(PValue::Null)
-                    }
-                    other => other,
-                }
+            LValue::Index(base, index, _) => {
+                let key = self.eval(f, index)?;
+                let parent = self.read_lvalue(f, base)?;
+                index_value(parent, &key)
             }
         }
     }
 
-    // ---- Function calls ----
+    // ---- Expressions ----
 
-    fn call_function(
-        &mut self,
-        id: usize,
-        machine: &MachineDecl,
-        name: &str,
-        args: &[PValue],
-    ) -> Result<HandlerOutcome, CheckError> {
-        // Look for function in machine first, then globals
-        let fun = machine
-            .body
-            .funs
-            .iter()
-            .find(|f| f.name == name)
-            .or_else(|| self.global_funs.get(name))
-            .cloned();
-
-        if let Some(fun) = fun {
-            if let Some(body) = &fun.body {
-                let mut env = self.make_env(id);
-                // Save original field values for fields that will be shadowed by params.
-                // In P, function parameters are local — they must NOT modify machine fields.
-                let mut saved_param_fields: Vec<(String, Option<PValue>)> = Vec::new();
-                for (i, param) in fun.params.iter().enumerate() {
-                    let original = self.instances[id].fields.get(&param.name).cloned();
-                    if original.is_some() {
-                        saved_param_fields.push((param.name.clone(), original));
-                    }
-                    env.insert(
-                        param.name.clone(),
-                        args.get(i).cloned().unwrap_or(PValue::Null),
-                    );
-                }
-                let result = self.exec_body(id, machine, body, &mut env);
-                // Restore fields that were shadowed by function parameters.
-                // This ensures params don't leak into machine state.
-                for (name, val) in saved_param_fields {
-                    if let Some(v) = val {
-                        self.instances[id].fields.insert(name, v);
-                    }
-                }
-                result
-            } else {
-                // Foreign function — no-op
-                Ok(HandlerOutcome::Return(None))
-            }
-        } else {
-            // Unknown function — could be an enum constructor, just ignore
-            Ok(HandlerOutcome::Return(None))
+    fn eval_bool(&mut self, f: &mut Frame, expr: &Expr, what: &str) -> Exec<bool> {
+        match self.eval(f, expr)? {
+            PValue::Bool(b) => Ok(b),
+            other => bug(format!(
+                "{what} condition evaluated to {other}, not a boolean"
+            )),
         }
     }
 
-    // ---- Default values ----
+    fn eval_event(&mut self, f: &mut Frame, expr: &Expr) -> Exec<String> {
+        match self.eval(f, expr)? {
+            PValue::EventId(name) => Ok(name),
+            PValue::Null => bug("null event"),
+            other => bug(format!("{other} is not an event")),
+        }
+    }
 
-    fn default_value_for_type(&self, ty: &PType) -> PValue {
-        match ty {
+    /// Arguments of `new`, `send`, `raise` and `goto`: none, one value, or a
+    /// tuple of several.
+    fn eval_payload(&mut self, f: &mut Frame, args: &[Expr]) -> Exec<Option<PValue>> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(f, arg)?);
+        }
+        Ok(match values.len() {
+            0 => None,
+            1 => values.pop(),
+            _ => Some(PValue::Tuple(values)),
+        })
+    }
+
+    fn eval_call(&mut self, f: &mut Frame, name: &str, args: &[Expr]) -> Exec<Option<PValue>> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval(f, arg)?);
+        }
+        let index = Arc::clone(&self.index);
+        let (fun, in_machine) = find_function(&index, &self.instances[f.id].machine, name)?;
+        self.call(f.id, fun, in_machine, values)
+    }
+
+    fn eval(&mut self, f: &mut Frame, expr: &Expr) -> Exec<PValue> {
+        Ok(match expr {
+            Expr::IntLit(v, _) => PValue::Int(*v),
+            Expr::FloatLit(v, _) => PValue::Float(OrderedFloat(*v)),
+            Expr::BoolLit(v, _) => PValue::Bool(*v),
+            Expr::StringLit(s, _) => PValue::String(s.clone()),
+            Expr::NullLit(_) => PValue::Null,
+            Expr::This(_) => PValue::MachineRef(f.id),
+            Expr::HaltEvent(_) => PValue::EventId("halt".to_string()),
+            Expr::Nondet(_) => PValue::Bool(self.choose_bool(false)?),
+            Expr::FairNondet(_) => PValue::Bool(self.choose_bool(true)?),
+            Expr::Iden(name, _) => self.read_var(f, name)?,
+            Expr::Paren(inner, _) => self.eval(f, inner)?,
+            Expr::UnnamedTuple(items, _) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval(f, item)?);
+                }
+                PValue::Tuple(values)
+            }
+            Expr::NamedTuple(items, _) => {
+                let mut values = Vec::with_capacity(items.len());
+                for (name, item) in items {
+                    values.push((name.clone(), self.eval(f, item)?));
+                }
+                PValue::NamedTuple(values)
+            }
+            Expr::NamedTupleAccess(base, field, _) => {
+                let value = self.eval(f, base)?;
+                named_field(value, field)?
+            }
+            Expr::TupleAccess(base, idx, _) => {
+                let value = self.eval(f, base)?;
+                tuple_element(value, *idx)?
+            }
+            Expr::SeqMapAccess(base, index, _) => {
+                let value = self.eval(f, base)?;
+                let key = self.eval(f, index)?;
+                index_value(value, &key)?
+            }
+            Expr::Keys(base, _) => match self.eval(f, base)? {
+                PValue::Map(map) => PValue::Seq(map.into_keys().collect()),
+                other => return bug(format!("keys of {other}, which is not a map")),
+            },
+            Expr::Values(base, _) => match self.eval(f, base)? {
+                PValue::Map(map) => PValue::Seq(map.into_values().collect()),
+                other => return bug(format!("values of {other}, which is not a map")),
+            },
+            Expr::Sizeof(base, _) => match self.eval(f, base)? {
+                PValue::Seq(items) | PValue::Set(items) => PValue::Int(items.len() as i64),
+                PValue::Map(map) => PValue::Int(map.len() as i64),
+                PValue::String(s) => PValue::Int(s.chars().count() as i64),
+                other => return bug(format!("sizeof {other}, which is not a collection")),
+            },
+            Expr::Default(ty, _) => self.default_value(ty),
+            Expr::New(interface, args, _) => {
+                let payload = self.eval_payload(f, args)?;
+                PValue::MachineRef(self.new_machine(f.id, interface, payload)?)
+            }
+            Expr::FunCall(name, args, _) => self.eval_call(f, name, args)?.unwrap_or(PValue::Null),
+            Expr::Neg(inner, _) => match self.eval(f, inner)? {
+                // Integers wrap on overflow, like the C# runtime of upstream P.
+                PValue::Int(i) => PValue::Int(i.wrapping_neg()),
+                PValue::Float(x) => PValue::Float(OrderedFloat(-x.0)),
+                other => return bug(format!("cannot negate {other}")),
+            },
+            Expr::Not(inner, _) => PValue::Bool(!self.eval_bool(f, inner, "'!'")?),
+            Expr::BinOp(BinOp::And, lhs, rhs, _) => {
+                PValue::Bool(self.eval_bool(f, lhs, "'&&'")? && self.eval_bool(f, rhs, "'&&'")?)
+            }
+            Expr::BinOp(BinOp::Or, lhs, rhs, _) => {
+                PValue::Bool(self.eval_bool(f, lhs, "'||'")? || self.eval_bool(f, rhs, "'||'")?)
+            }
+            Expr::BinOp(op, lhs, rhs, _) => {
+                let l = self.eval(f, lhs)?;
+                let r = self.eval(f, rhs)?;
+                binop(*op, l, r)?
+            }
+            Expr::Cast(inner, ty, _) => {
+                let value = self.eval(f, inner)?;
+                self.cast(value, ty)?
+            }
+            Expr::Choose(arg, _) => match arg {
+                None => PValue::Bool(self.choose_bool(false)?),
+                Some(arg) => match self.eval(f, arg)? {
+                    PValue::Int(n) if n <= 0 => PValue::Int(0),
+                    PValue::Int(n) if n > CHOOSE_LIMIT => {
+                        return bug(format!("choose({n}) exceeds the maximum of {CHOOSE_LIMIT}"));
+                    }
+                    PValue::Int(n) => PValue::Int(self.choose_index(n as usize)? as i64),
+                    PValue::Seq(items) | PValue::Set(items) => self.choose_element(items)?,
+                    PValue::Map(map) => self.choose_element(map.into_keys().collect())?,
+                    other => return bug(format!("cannot choose from {other}")),
+                },
+            },
+            Expr::FormatString(fmt, args, _) => {
+                let mut text = fmt.clone();
+                for (i, arg) in args.iter().enumerate() {
+                    let value = self.eval(f, arg)?;
+                    text = text.replace(&format!("{{{i}}}"), &value.to_string());
+                }
+                PValue::String(text)
+            }
+        })
+    }
+
+    fn choose_element(&mut self, items: Vec<PValue>) -> Exec<PValue> {
+        if items.is_empty() {
+            return bug("cannot choose from an empty collection");
+        }
+        if items.len() as i64 > CHOOSE_LIMIT {
+            return bug(format!(
+                "choose from a collection of {} elements exceeds the maximum of {CHOOSE_LIMIT}",
+                items.len()
+            ));
+        }
+        let i = self.choose_index(items.len())?;
+        Ok(items.into_iter().nth(i).unwrap_or(PValue::Null))
+    }
+
+    fn cast(&self, value: PValue, ty: &PType) -> Exec<PValue> {
+        let target = self.resolve_type(ty);
+        Ok(match (target, value) {
+            (PType::Int, PValue::Int(i)) => PValue::Int(i),
+            // Float to int truncates toward zero.
+            (PType::Int, PValue::Float(x)) => PValue::Int(x.0 as i64),
+            (PType::Int, PValue::EnumVal(_, elem)) => {
+                PValue::Int(self.index.enum_values.get(&elem).copied().unwrap_or(0))
+            }
+            (PType::Float, PValue::Float(x)) => PValue::Float(x),
+            (PType::Float, PValue::Int(i)) => PValue::Float(OrderedFloat(i as f64)),
+            (PType::Named(name), value) if self.index.enums.contains_key(name) => match value {
+                PValue::EnumVal(enum_name, _) if &enum_name != name => {
+                    return bug(format!(
+                        "invalid cast: value of type {enum_name} cannot be cast to {name}"
+                    ));
+                }
+                PValue::EnumVal(..) => value,
+                PValue::Int(i) => {
+                    let elems = &self.index.enums[name];
+                    match elems
+                        .iter()
+                        .find(|e| self.index.enum_values.get(*e) == Some(&i))
+                    {
+                        Some(elem) => PValue::EnumVal(name.clone(), elem.clone()),
+                        None => {
+                            return bug(format!("invalid cast: {i} is not a value of enum {name}"));
+                        }
+                    }
+                }
+                other => {
+                    return bug(format!(
+                        "invalid cast: cannot cast {other} to enum type {name}"
+                    ));
+                }
+            },
+            (PType::Int | PType::Float | PType::Bool | PType::StringType, PValue::Null)
+            | (
+                PType::Tuple(_)
+                | PType::NamedTuple(_)
+                | PType::Seq(_)
+                | PType::Set(_)
+                | PType::Map(..),
+                PValue::Null,
+            ) => {
+                return bug(format!(
+                    "invalid cast: cannot cast null to {}",
+                    type_name(ty)
+                ));
+            }
+            (PType::Int | PType::Float, other) => {
+                return bug(format!(
+                    "invalid cast: cannot cast {other} to {}",
+                    type_name(ty)
+                ));
+            }
+            // Other casts change only the static type.
+            (_, value) => value,
+        })
+    }
+
+    /// Follows typedefs to the underlying type.
+    fn resolve_type<'t>(&'t self, ty: &'t PType) -> &'t PType {
+        let mut ty = ty;
+        for _ in 0..64 {
+            match ty {
+                PType::Named(name) => match self.index.typedefs.get(name) {
+                    Some(inner) => ty = inner,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        ty
+    }
+
+    fn default_value(&self, ty: &PType) -> PValue {
+        match self.resolve_type(ty) {
             PType::Bool => PValue::Bool(false),
             PType::Int => PValue::Int(0),
             PType::Float => PValue::Float(OrderedFloat(0.0)),
             PType::StringType => PValue::String(String::new()),
-            PType::Event => PValue::Null,
-            PType::Machine => PValue::Null,
-            PType::Any => PValue::Null,
             PType::Seq(_) => PValue::Seq(Vec::new()),
             PType::Set(_) => PValue::Set(Vec::new()),
-            PType::Map(_, _) => PValue::Map(BTreeMap::new()),
-            PType::Tuple(ts) => {
-                PValue::Tuple(ts.iter().map(|t| self.default_value_for_type(t)).collect())
-            }
+            PType::Map(..) => PValue::Map(BTreeMap::new()),
+            PType::Tuple(ts) => PValue::Tuple(ts.iter().map(|t| self.default_value(t)).collect()),
             PType::NamedTuple(fields) => PValue::NamedTuple(
                 fields
                     .iter()
-                    .map(|(n, t)| (n.clone(), self.default_value_for_type(t)))
+                    .map(|(n, t)| (n.clone(), self.default_value(t)))
                     .collect(),
             ),
-            PType::Named(name) => {
-                if let Some(elems) = self.enums.get(name) {
-                    // Default enum value is the element with the lowest numeric value
-                    let mut best_elem = elems.first().cloned();
-                    let mut best_val = i64::MAX;
-                    for elem in elems {
-                        if let Some(&val) = self.enum_values.get(elem)
-                            && val < best_val
-                        {
-                            best_val = val;
-                            best_elem = Some(elem.clone());
-                        }
-                    }
-                    if let Some(elem) = best_elem {
-                        return PValue::EnumVal(name.clone(), elem);
-                    }
-                }
-                if let Some(td) = self.typedefs.get(name) {
-                    return self.default_value_for_type(td);
-                }
-                PValue::Null
-            }
-            PType::Data => PValue::Null,
+            PType::Named(name) => match self.index.enums.get(name) {
+                // The element with the lowest value, as in upstream P.
+                Some(elems) => elems
+                    .iter()
+                    .min_by_key(|e| self.index.enum_values.get(*e).copied().unwrap_or(i64::MAX))
+                    .map_or(PValue::Null, |e| PValue::EnumVal(name.clone(), e.clone())),
+                None => PValue::Null,
+            },
+            PType::Event | PType::Machine | PType::Any | PType::Data => PValue::Null,
         }
+    }
+
+    /// Describes a failed assertion without a message: its condition and,
+    /// when the source is known, its location.
+    fn describe(&self, expr: &Expr, span: Span) -> String {
+        let text = format_expr(expr);
+        match self.files.get(span.file) {
+            Some(file) => {
+                let (line, column) = offset_to_line_col(&file.text, span.start);
+                format!("{text} ({}:{line}:{column})", file.path.display())
+            }
+            None => text,
+        }
+    }
+}
+
+enum Entered {
+    Done,
+    Raised(Event),
+    Goto(String, Option<PValue>),
+}
+
+enum WithHandler<'a> {
+    Anon(&'a AnonEventHandler),
+    Named(&'a str),
+}
+
+enum Handler<'a> {
+    Do(&'a OnEventDoAction),
+    Goto(&'a OnEventGotoState),
+    Ignore,
+}
+
+fn state_in<'a>(index: &'a ProgramIndex, inst: &Instance) -> Option<&'a StateDecl> {
+    index
+        .machine(&inst.machine)?
+        .body
+        .states
+        .iter()
+        .find(|s| s.name == inst.state)
+}
+
+/// A function visible from `machine`: its own functions first, then global
+/// ones. The flag tells whether it is a machine function (fields in scope).
+fn find_function<'a>(
+    index: &'a ProgramIndex,
+    machine: &str,
+    name: &str,
+) -> Exec<(&'a FunDecl, bool)> {
+    if let Some(fun) = index
+        .machine(machine)
+        .and_then(|m| m.body.funs.iter().find(|f| f.name == name))
+    {
+        return Ok((fun, true));
+    }
+    match index.global_funs.get(name) {
+        Some(fun) => Ok((fun, false)),
+        None => bug(format!("unknown function '{name}'")),
+    }
+}
+
+fn find_handler<'a>(state: &'a StateDecl, event: &str) -> Option<Handler<'a>> {
+    state.items.iter().find_map(|item| match item {
+        StateBodyItem::OnEventDoAction(on) if on.events.iter().any(|e| e == event) => {
+            Some(Handler::Do(on))
+        }
+        StateBodyItem::OnEventGotoState(on) if on.events.iter().any(|e| e == event) => {
+            Some(Handler::Goto(on))
+        }
+        StateBodyItem::Ignore(events, _) if events.iter().any(|e| e == event) => {
+            Some(Handler::Ignore)
+        }
+        _ => None,
+    })
+}
+
+fn handles(state: &StateDecl, event: &str) -> bool {
+    matches!(
+        find_handler(state, event),
+        Some(Handler::Do(_) | Handler::Goto(_))
+    )
+}
+
+fn defers(state: &StateDecl, event: &str) -> bool {
+    state.items.iter().any(
+        |item| matches!(item, StateBodyItem::Defer(events, _) if events.iter().any(|e| e == event)),
+    )
+}
+
+fn ignores(state: &StateDecl, event: &str) -> bool {
+    state
+        .items
+        .iter()
+        .any(|item| matches!(item, StateBodyItem::Ignore(events, _) if events.iter().any(|e| e == event)))
+}
+
+/// Whether a `receive` waiting for `events` takes `event`.
+fn receives(events: &[String], event: &str) -> bool {
+    event == "halt" || events.iter().any(|e| e == event)
+}
+
+fn seq_index(key: &PValue, len: usize, what: &str) -> Exec<usize> {
+    match key {
+        PValue::Int(i) if *i >= 0 && (*i as usize) < len => Ok(*i as usize),
+        PValue::Int(i) => bug(format!(
+            "index out of bounds: cannot {what} index {i} of a sequence of size {}",
+            if what == "insert into" { len - 1 } else { len }
+        )),
+        other => bug(format!("sequence index {other} is not an integer")),
+    }
+}
+
+fn named_field(value: PValue, field: &str) -> Exec<PValue> {
+    match value {
+        PValue::NamedTuple(fields) => match fields.into_iter().find(|(n, _)| n == field) {
+            Some((_, v)) => Ok(v),
+            None => bug(format!("named tuple has no field '{field}'")),
+        },
+        other => bug(format!("cannot read field '{field}' of {other}")),
+    }
+}
+
+fn tuple_element(value: PValue, idx: usize) -> Exec<PValue> {
+    match value {
+        PValue::Tuple(items) if idx < items.len() => {
+            Ok(items.into_iter().nth(idx).unwrap_or(PValue::Null))
+        }
+        other => bug(format!("cannot read element {idx} of {other}")),
+    }
+}
+
+fn index_value(value: PValue, key: &PValue) -> Exec<PValue> {
+    match value {
+        PValue::Seq(items) | PValue::Set(items) => {
+            let i = seq_index(key, items.len(), "read")?;
+            Ok(items.into_iter().nth(i).unwrap_or(PValue::Null))
+        }
+        PValue::Map(mut map) => match map.remove(key) {
+            Some(v) => Ok(v),
+            None => bug(format!("key not found in map: {key}")),
+        },
+        other => bug(format!("cannot index into {other}")),
+    }
+}
+
+fn binop(op: BinOp, l: PValue, r: PValue) -> Exec<PValue> {
+    use PValue::{Bool, Float, Int};
+    let overflow = || bug(format!("integer overflow in {l} {} {r}", op_symbol(op)));
+    Ok(match (op, &l, &r) {
+        // Integers wrap on overflow, like the C# runtime of upstream P.
+        (BinOp::Add, Int(a), Int(b)) => Int(a.wrapping_add(*b)),
+        (BinOp::Sub, Int(a), Int(b)) => Int(a.wrapping_sub(*b)),
+        (BinOp::Mul, Int(a), Int(b)) => Int(a.wrapping_mul(*b)),
+        (BinOp::Div | BinOp::Mod, Int(_), Int(0)) => {
+            return bug(format!("division by zero in {l} {} {r}", op_symbol(op)));
+        }
+        (BinOp::Div, Int(a), Int(b)) => match a.checked_div(*b) {
+            Some(v) => Int(v),
+            None => return overflow(),
+        },
+        (BinOp::Mod, Int(a), Int(b)) => match a.checked_rem(*b) {
+            Some(v) => Int(v),
+            None => return overflow(),
+        },
+        (BinOp::Add, Float(a), Float(b)) => Float(OrderedFloat(a.0 + b.0)),
+        (BinOp::Sub, Float(a), Float(b)) => Float(OrderedFloat(a.0 - b.0)),
+        (BinOp::Mul, Float(a), Float(b)) => Float(OrderedFloat(a.0 * b.0)),
+        (BinOp::Div, Float(a), Float(b)) => Float(OrderedFloat(a.0 / b.0)),
+        (BinOp::Mod, Float(a), Float(b)) => Float(OrderedFloat(a.0 % b.0)),
+        (BinOp::Add, PValue::String(a), PValue::String(b)) => PValue::String(format!("{a}{b}")),
+        (BinOp::Eq, ..) => Bool(l == r),
+        (BinOp::Ne, ..) => Bool(l != r),
+        (BinOp::Lt, ..) => Bool(l < r),
+        (BinOp::Gt, ..) => Bool(l > r),
+        (BinOp::Le, ..) => Bool(l <= r),
+        (BinOp::Ge, ..) => Bool(l >= r),
+        (BinOp::In, _, PValue::Map(map)) => Bool(map.contains_key(&l)),
+        (BinOp::In, _, PValue::Seq(items) | PValue::Set(items)) => Bool(items.contains(&l)),
+        _ => {
+            return bug(format!(
+                "invalid operands for '{}': {l} and {r}",
+                op_symbol(op)
+            ));
+        }
+    })
+}
+
+fn op_symbol(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Gt => ">",
+        BinOp::Le => "<=",
+        BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+        BinOp::In => "in",
+    }
+}
+
+fn type_name(ty: &PType) -> String {
+    match ty {
+        PType::Bool => "bool".into(),
+        PType::Int => "int".into(),
+        PType::Float => "float".into(),
+        PType::StringType => "string".into(),
+        PType::Event => "event".into(),
+        PType::Machine => "machine".into(),
+        PType::Data => "data".into(),
+        PType::Any => "any".into(),
+        PType::Seq(_) => "seq".into(),
+        PType::Set(_) => "set".into(),
+        PType::Map(..) => "map".into(),
+        PType::Tuple(_) | PType::NamedTuple(_) => "tuple".into(),
+        PType::Named(name) => name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_division_by_zero_and_min_over_minus_one_are_bugs() {
+        assert!(binop(BinOp::Div, PValue::Int(1), PValue::Int(0)).is_err());
+        assert!(binop(BinOp::Mod, PValue::Int(1), PValue::Int(0)).is_err());
+        assert!(binop(BinOp::Div, PValue::Int(i64::MIN), PValue::Int(-1)).is_err());
+        assert!(matches!(
+            binop(BinOp::Add, PValue::Int(i64::MAX), PValue::Int(1)),
+            Ok(PValue::Int(i64::MIN))
+        ));
     }
 }

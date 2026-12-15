@@ -8,6 +8,10 @@ pub type Iden = String;
 #[derive(Debug, Clone)]
 pub struct Program {
     pub decls: Vec<TopDecl>,
+    /// PVerifier-only syntax the parser skips (proofs, invariants, `pure`
+    /// functions, contracts): the checker has no use for it, and the
+    /// formatter cannot print it back.
+    pub skipped: Vec<Span>,
 }
 
 // ---------- Top-level declarations ----------
@@ -215,13 +219,52 @@ pub struct TestDecl {
     pub module_expr: ModExpr,
     pub params: Option<Vec<ParamRange>>,
     pub assume_expr: Option<Expr>,
+    /// `pairwise` or `(N wise)` coverage for parametric tests.
+    pub coverage: Option<TestCoverage>,
+    /// `refines <modExpr>` clause of a refinement test.
+    pub refines: Option<ModExpr>,
     pub span: Span,
+}
+
+/// Combinatorial coverage requested for a parametric test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestCoverage {
+    /// `pairwise`, equivalent to `(2 wise)`.
+    Pairwise,
+    /// `(N wise)`.
+    Wise(i64),
+}
+
+impl TestCoverage {
+    /// The `t` in t-wise coverage.
+    pub fn t(self) -> i64 {
+        match self {
+            TestCoverage::Pairwise => 2,
+            TestCoverage::Wise(n) => n,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ParamRange {
     pub name: Iden,
-    pub values: Vec<i64>,
+    pub values: Vec<ParamValue>,
+}
+
+/// A literal value in a parametric test range (`g in [1, -2]`, `b in [true, false]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParamValue {
+    Int(i64),
+    Bool(bool),
+}
+
+impl std::fmt::Display for ParamValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParamValue::Int(v) => write!(f, "{v}"),
+            ParamValue::Bool(b) => write!(f, "{b}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

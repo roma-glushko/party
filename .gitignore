@@ -1,2 +1,4 @@
 target/
 .idea/
+# Schedules `party verify` saves next to a project when it finds a bug
+*.prun

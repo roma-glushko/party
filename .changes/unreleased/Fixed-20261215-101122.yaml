@@ -1,0 +1,3 @@
+kind: Fixed
+body: A `goto` in a state's entry function, as in `entry Setup;`, now changes state. Before, it was ignored.
+time: 2026-12-15T10:11:22.558163+01:00
