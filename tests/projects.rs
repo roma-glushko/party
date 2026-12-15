@@ -164,3 +164,49 @@ fn a_missing_included_project_is_an_error() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn errors_say_which_file_and_line_they_are_in() {
+    // Every error here is in the second file, so each must name it, with the
+    // line and column counted in it, whichever check finds the error.
+    let dir = Scratch::new("locations");
+    dir.write(
+        "a.p",
+        "event eA;\n\nmachine Main {\n  start state S { }\n}\n",
+    )
+    .write(
+        "b.p",
+        "// the second file\nmachine Other {\n  state S {\n    on eB goto T;\n  }\n}\n\n\
+         fun F(): int {\n  return true;\n}\n",
+    );
+    let b = dir.path().join("b.p");
+    let b = b.display();
+    assert_eq!(
+        errors(dir.path()),
+        [
+            format!("{b}:2:1: machine 'Other' does not have a start state"),
+            format!(
+                "{b}:3:3: state 'T' referenced in transition from 'S' on event 'eB' does not exist in machine 'Other'"
+            ),
+            format!("{b}:3:3: unknown event 'eB' in handler of state 'S' in machine 'Other'"),
+            format!("{b}:9:3: return type mismatch: expected int, got bool"),
+        ]
+    );
+}
+
+#[test]
+fn syntax_errors_say_which_file_and_line_they_are_in() {
+    let dir = Scratch::new("syntax-locations");
+    dir.write("a.p", MAIN).write(
+        "b.p",
+        "\nmachine Other {\n  start state S { entry { goto ; } }\n}\n",
+    );
+    let b = dir.path().join("b.p");
+    assert_eq!(
+        errors(dir.path()),
+        [format!(
+            "{}:3:32: Parse error: expected identifier, got ';' (Semi)",
+            b.display()
+        )]
+    );
+}

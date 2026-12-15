@@ -5,6 +5,12 @@ use super::token::{Span, SpannedToken, Token};
 /// Lex source code into a vector of spanned tokens.
 /// Returns an error with the byte offset of the first unrecognized token.
 pub fn lex(source: &str) -> Result<Vec<SpannedToken>, LexError> {
+    lex_file(source, 0)
+}
+
+/// Lex the source of the file numbered `file` among those compiled together, so
+/// that each token, and each node parsed from it, says which file it is in.
+pub fn lex_file(source: &str, file: usize) -> Result<Vec<SpannedToken>, LexError> {
     let mut tokens = Vec::new();
     let mut lexer = Token::lexer(source);
 
@@ -14,7 +20,11 @@ pub fn lex(source: &str) -> Result<Vec<SpannedToken>, LexError> {
             Ok(kind) => {
                 tokens.push(SpannedToken {
                     kind,
-                    span: Span::new(span.start, span.end),
+                    span: Span {
+                        start: span.start,
+                        end: span.end,
+                        file,
+                    },
                 });
             }
             Err(()) => {

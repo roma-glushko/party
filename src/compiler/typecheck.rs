@@ -3,15 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::SourceFile;
 use super::ast::*;
 use super::errors::CompileError;
 use super::token::Span;
 use super::types::PResolvedType;
 
-/// Run all static analysis on a parsed program.
+/// Run all static analysis on a parsed program: `programs[i]` parsed from
+/// `files[i]`, lexed as file `i` so that errors can say where they are.
 /// Returns errors if any static checks fail.
-pub fn check_program(programs: &[Program], source: &str) -> Result<(), Vec<CompileError>> {
-    let mut checker = TypeChecker::new(source);
+pub fn check_program(programs: &[Program], files: &[SourceFile]) -> Result<(), Vec<CompileError>> {
+    let mut checker = TypeChecker::new(files);
     checker.check(programs)?;
     Ok(())
 }
@@ -35,6 +37,7 @@ struct MachineInfo {
     observes: Option<Vec<String>>,
     state_handlers: HashMap<String, StateHandlerInfo>,
     entry_payload: Option<PResolvedType>,
+    span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +50,8 @@ struct StateHandlerInfo {
     ignored: Vec<String>,
     is_start: bool,
     temperature: Option<Temperature>,
+    /// The state's declaration, where errors about its handlers are reported.
+    span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +92,7 @@ struct EnumInfo {
 }
 
 struct TypeChecker<'a> {
-    source: &'a str,
+    files: &'a [SourceFile],
     errors: Vec<CompileError>,
     // Global declarations
     events: HashMap<String, EventInfo>,
@@ -107,9 +112,9 @@ struct TypeChecker<'a> {
 }
 
 impl<'a> TypeChecker<'a> {
-    fn new(source: &'a str) -> Self {
+    fn new(files: &'a [SourceFile]) -> Self {
         let mut tc = Self {
-            source,
+            files,
             errors: Vec::new(),
             events: HashMap::new(),
             machines: HashMap::new(),
@@ -134,8 +139,13 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn err(&mut self, msg: impl Into<String>, span: Span) {
-        self.errors
-            .push(CompileError::from_offset(msg, self.source, span.start));
+        let error = match self.files.get(span.file) {
+            Some(file) => {
+                CompileError::from_offset(msg, &file.text, span.start).in_file(&file.path)
+            }
+            None => CompileError::new(msg),
+        };
+        self.errors.push(error);
     }
 
     /// The spec monitor whose code `ctx` is cannot `action`.
@@ -336,6 +346,7 @@ impl<'a> TypeChecker<'a> {
             observes: m.observes.clone(),
             state_handlers: HashMap::new(),
             entry_payload: None,
+            span: m.span,
         };
 
         // Register fields
@@ -413,6 +424,7 @@ impl<'a> TypeChecker<'a> {
             ignored: Vec::new(),
             is_start: state.is_start,
             temperature: state.temperature,
+            span: state.span,
         };
 
         for item in &state.items {
@@ -703,9 +715,10 @@ impl<'a> TypeChecker<'a> {
                         && !self.events.contains_key(event)
                         && !self.event_sets.contains_key(event)
                     {
-                        self.errors.push(CompileError::new(format!(
-                            "unknown event '{event}' in handler of state '{state_name}' in machine '{mname}'"
-                        )));
+                        self.err(
+                            format!("unknown event '{event}' in handler of state '{state_name}' in machine '{mname}'"),
+                            handler.span,
+                        );
                     }
                 }
                 for event in &handler.deferred {
@@ -713,9 +726,10 @@ impl<'a> TypeChecker<'a> {
                         && !self.events.contains_key(event)
                         && !self.event_sets.contains_key(event)
                     {
-                        self.errors.push(CompileError::new(format!(
-                            "unknown event '{event}' in defer of state '{state_name}' in machine '{mname}'"
-                        )));
+                        self.err(
+                            format!("unknown event '{event}' in defer of state '{state_name}' in machine '{mname}'"),
+                            handler.span,
+                        );
                     }
                 }
                 for event in &handler.ignored {
@@ -723,9 +737,10 @@ impl<'a> TypeChecker<'a> {
                         && !self.events.contains_key(event)
                         && !self.event_sets.contains_key(event)
                     {
-                        self.errors.push(CompileError::new(format!(
-                            "unknown event '{event}' in ignore of state '{state_name}' in machine '{mname}'"
-                        )));
+                        self.err(
+                            format!("unknown event '{event}' in ignore of state '{state_name}' in machine '{mname}'"),
+                            handler.span,
+                        );
                     }
                 }
             }
@@ -737,9 +752,10 @@ impl<'a> TypeChecker<'a> {
 
         // Must have a start state
         if machine.start_state.is_none() {
-            self.errors.push(CompileError::new(format!(
-                "machine '{name}' does not have a start state"
-            )));
+            self.err(
+                format!("machine '{name}' does not have a start state"),
+                machine.span,
+            );
         }
 
         // Validate goto targets exist
@@ -748,9 +764,10 @@ impl<'a> TypeChecker<'a> {
                 if let HandlerKind::Goto(target) = kind
                     && !machine.states.contains(target)
                 {
-                    self.errors.push(CompileError::new(format!(
-                            "state '{target}' referenced in transition from '{state_name}' on event '{event}' does not exist in machine '{name}'"
-                        )));
+                    self.err(
+                        format!("state '{target}' referenced in transition from '{state_name}' on event '{event}' does not exist in machine '{name}'"),
+                        handler.span,
+                    );
                 }
             }
 
@@ -770,9 +787,10 @@ impl<'a> TypeChecker<'a> {
         if machine.is_spec {
             for (state_name, handler) in &machine.state_handlers {
                 for event in &handler.deferred {
-                    self.errors.push(CompileError::new(format!(
-                        "spec machine '{name}' cannot defer events (state '{state_name}', event '{event}')"
-                    )));
+                    self.err(
+                        format!("spec machine '{name}' cannot defer events (state '{state_name}', event '{event}')"),
+                        handler.span,
+                    );
                 }
             }
         }
@@ -2216,7 +2234,12 @@ impl<'a> TypeChecker<'a> {
                                         self.check_exit_purity(&handler.body, &m.name, &state.name);
                                     }
                                     if let Some(fn_name) = &ee.fun_name {
-                                        self.check_named_exit_purity(fn_name, &m.name, &state.name);
+                                        self.check_named_exit_purity(
+                                            fn_name,
+                                            &m.name,
+                                            &state.name,
+                                            ee.span,
+                                        );
                                     }
                                 }
                                 StateBodyItem::OnEventGotoState(on) => {
@@ -2224,7 +2247,12 @@ impl<'a> TypeChecker<'a> {
                                         self.check_exit_purity(&handler.body, &m.name, &state.name);
                                     }
                                     if let Some(fn_name) = &on.with_fun_name {
-                                        self.check_named_exit_purity(fn_name, &m.name, &state.name);
+                                        self.check_named_exit_purity(
+                                            fn_name,
+                                            &m.name,
+                                            &state.name,
+                                            on.span,
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -2317,19 +2345,23 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_named_exit_purity(&mut self, fn_name: &str, machine: &str, state: &str) {
+    fn check_named_exit_purity(&mut self, fn_name: &str, machine: &str, state: &str, span: Span) {
         // Check if the named function contains forbidden operations
-        if let Some(finfo) = self.functions.get(fn_name) {
-            if finfo.can_raise {
-                self.errors.push(CompileError::new(format!(
-                    "exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot raise events"
-                )));
-            }
-            if finfo.can_change_state {
-                self.errors.push(CompileError::new(format!(
-                    "exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot change state"
-                )));
-            }
+        let Some(finfo) = self.functions.get(fn_name) else {
+            return;
+        };
+        let (can_raise, can_change_state) = (finfo.can_raise, finfo.can_change_state);
+        if can_raise {
+            self.err(
+                format!("exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot raise events"),
+                span,
+            );
+        }
+        if can_change_state {
+            self.err(
+                format!("exit/transition function '{fn_name}' in machine '{machine}' state '{state}' cannot change state"),
+                span,
+            );
         }
     }
 
