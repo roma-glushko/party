@@ -23,8 +23,8 @@ pub fn compile(test_dir: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
     if test_dir.is_dir() {
         for entry in std::fs::read_dir(test_dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "p") {
-                let content = std::fs::read_to_string(&path).unwrap();
+            if path.extension().is_some_and(|e| e == "p") && !is_hidden(&path) {
+                let content = read_source(&path).map_err(|e| vec![e])?;
                 sources.push((path, content));
             }
         }
@@ -78,4 +78,22 @@ pub fn compile(test_dir: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
     typecheck::check_program(&programs, &combined_source)?;
 
     Ok(CompiledProgram { programs })
+}
+
+/// The text of a P source file, read as P reads it (.NET's `File.ReadAllText`):
+/// a UTF-8 byte order mark is dropped, and bytes that are not UTF-8 become
+/// U+FFFD, so they are an error only where the lexer meets them.
+fn read_source(path: &Path) -> Result<String, CompileError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| CompileError::new(format!("cannot read {}: {e}", path.display())))?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Hidden files, such as the `._name.p` metadata macOS leaves next to a copied
+/// file, are not sources: P skips them too.
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'))
 }
