@@ -122,7 +122,9 @@ spec ConservedTotal observes eBranchOpened, eSnapshotPart {
   var parts: map[machine, int];
 
   start state Checking {
-    on eBranchOpened do (b: (branch: machine, balance: int)) { opening[b.branch] = b.balance; }
+    on eBranchOpened do (b: (branch: machine, balance: int)) {
+      opening[b.branch] = b.balance;
+    }
     on eSnapshotPart do (p: tPart) {
       var b: machine;
       var expected: int;

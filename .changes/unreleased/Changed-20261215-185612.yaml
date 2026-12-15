@@ -1,0 +1,3 @@
+kind: Changed
+body: '`party format` puts a handler or function body on one line only when it is empty, as in `on eDone do { }`. Before, it put a body holding one assignment on one line however long that line became, but spread a body holding one call or `send` over three lines.'
+time: 2026-12-15T18:56:12.437283+01:00

@@ -99,7 +99,9 @@ machine Receiver {
   var expected: bool;
 
   start state Receiving {
-    entry (ackChannel: machine) { channel = ackChannel; }
+    entry (ackChannel: machine) {
+      channel = ackChannel;
+    }
 
     on eFrame do (f: tFrame) {
       if (f.bit == expected) {

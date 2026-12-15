@@ -153,6 +153,46 @@ fn style_short_handler_inline() {
 }
 
 #[test]
+fn only_empty_bodies_stay_on_one_line() {
+    // Whatever its statement, a body that does something gets lines of its own.
+    let input = "\
+event E;
+machine M {
+  var x: int;
+  start state S {
+    entry { x = 0; }
+    on E do { Reset(); }
+    exit { }
+  }
+  fun Reset() { x = 0; }
+}
+";
+    let expected = "\
+event E;
+
+machine M {
+  var x: int;
+
+  start state S {
+    entry {
+      x = 0;
+    }
+
+    on E do {
+      Reset();
+    }
+    exit { }
+  }
+
+  fun Reset() {
+    x = 0;
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
 fn style_named_tuple_no_trailing_comma() {
     let input = "machine M { start state S { entry { send this, E, (s = null); } } } event E: any;";
     let output = format_source(input);
@@ -281,7 +321,9 @@ machine Main {
   var x: int;
 
   start state Init {
-    entry { x = 0; }
+    entry {
+      x = 0;
+    }
 
     on E goto Init;
   }

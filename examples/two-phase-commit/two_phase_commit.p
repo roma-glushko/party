@@ -150,7 +150,9 @@ machine VoteTimer {
   var coordinator: machine;
 
   start state Running {
-    entry (c: machine) { coordinator = c; }
+    entry (c: machine) {
+      coordinator = c;
+    }
 
     on eStartVoteTimer do (txId: int) {
       if ($) {

@@ -141,7 +141,9 @@ machine Acceptor {
   var acceptedValue: int;
 
   start state Serving {
-    entry (l: machine) { learner = l; }
+    entry (l: machine) {
+      learner = l;
+    }
 
     on ePrepare do (req: (proposer: machine, ballot: int)) {
       if (req.ballot > promised) {
@@ -171,7 +173,9 @@ machine Learner {
   var acceptedBy: map[int, set[machine]];
 
   start state Learning {
-    entry (numAcceptors: int) { majority = numAcceptors / 2 + 1; }
+    entry (numAcceptors: int) {
+      majority = numAcceptors / 2 + 1;
+    }
 
     on eAccepted do (a: (acceptor: machine, ballot: int, value: int)) {
       if (!(a.ballot in acceptedBy)) {

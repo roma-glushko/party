@@ -44,7 +44,9 @@ machine RaftNode {
   }
 
   state FollowerState {
-    entry { role = Follower; }
+    entry {
+      role = Follower;
+    }
 
     on eTimeout do {
       goto CandidateState;
@@ -228,7 +230,9 @@ machine RaftTimer {
   var target: machine;
 
   start state Active {
-    entry (payload: machine) { target = payload; }
+    entry (payload: machine) {
+      target = payload;
+    }
 
     on eTimeout do {
       if ($) {

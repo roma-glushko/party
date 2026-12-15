@@ -5,7 +5,7 @@
 //! - No space before the colon in declarations: `var x: int;`, `event E: int;`
 //! - Opening brace on same line, content on next line
 //! - Blank line before event handlers (on/defer/ignore) that follow entry/exit
-//! - Short bodies on one line: `on E do { }`, `entry { x = 0; }`
+//! - Empty bodies on one line: `on E do { }`; a body with statements gets lines of its own
 //! - Machine members grouped: variables, then states, then functions
 //!
 //! Comments are preserved from the original source (`format_program_with_source`):
@@ -483,25 +483,6 @@ impl<'a> Formatter<'a> {
         self.output.insert_str(out_start, &text);
     }
 
-    /// Check if a function body is "short" enough to render on one line.
-    fn is_short_body(body: &FunctionBody) -> bool {
-        if !body.var_decls.is_empty() {
-            return false;
-        }
-        let mut stmts = block_stmts(&body.stmts);
-        match (stmts.next(), stmts.next()) {
-            (None, _) => true,
-            (Some(stmt), None) => matches!(
-                stmt,
-                Stmt::Break(_)
-                    | Stmt::Continue(_)
-                    | Stmt::Return { value: None, .. }
-                    | Stmt::Assign { .. }
-            ),
-            _ => false,
-        }
-    }
-
     // ---- Program ----
 
     fn fmt_program(&mut self, prog: &Program) {
@@ -902,16 +883,11 @@ impl<'a> Formatter<'a> {
         self.fmt_body_inline_or_block(body);
     }
 
+    /// A body that does nothing goes on one line, `{ }`, unless it holds comments.
     fn fmt_body_inline_or_block(&mut self, body: &FunctionBody) {
-        // A body with comments inside is never put on one line.
-        if Self::is_short_body(body) && self.comments_in(body.span.start, body.span.end).is_empty()
-        {
-            self.push("{ ");
-            for stmt in block_stmts(&body.stmts) {
-                self.fmt_stmt(stmt);
-                self.push(" ");
-            }
-            self.push("}");
+        let empty = body.var_decls.is_empty() && block_stmts(&body.stmts).next().is_none();
+        if empty && self.comments_in(body.span.start, body.span.end).is_empty() {
+            self.push("{ }");
         } else {
             self.fmt_function_body(body);
         }

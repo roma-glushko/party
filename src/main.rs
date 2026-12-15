@@ -50,7 +50,7 @@ enum Command {
     /// formatting without modifying files (useful in CI).
     ///
     /// Style: 2-space indent, consistent spacing, blank lines
-    /// between state handlers, short bodies on one line.
+    /// between state handlers, empty bodies on one line.
     Format {
         /// .p file or directory containing .p files
         path: PathBuf,

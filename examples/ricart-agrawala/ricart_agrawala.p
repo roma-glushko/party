@@ -144,7 +144,9 @@ spec MutualExclusion observes eEnterCS, eExitCS {
       occupied = true;
       holder = id;
     }
-    on eExitCS do (id: int) { occupied = false; }
+    on eExitCS do (id: int) {
+      occupied = false;
+    }
   }
 }
 
