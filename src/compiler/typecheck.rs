@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use indexmap::IndexMap;
+
 use super::SourceFile;
 use super::ast::*;
 use super::errors::CompileError;
@@ -35,7 +37,7 @@ struct MachineInfo {
     fields: Vec<(String, PResolvedType)>,
     functions: Vec<String>,
     observes: Option<Vec<String>>,
-    state_handlers: HashMap<String, StateHandlerInfo>,
+    state_handlers: IndexMap<String, StateHandlerInfo>,
     entry_payload: Option<PResolvedType>,
     span: Span,
 }
@@ -91,24 +93,26 @@ struct EnumInfo {
     elements: Vec<String>,
 }
 
+/// Declarations are kept in insertion order, which is declaration order, so
+/// that errors found by walking them come in the same order on every run.
 struct TypeChecker<'a> {
     files: &'a [SourceFile],
     errors: Vec<CompileError>,
     // Global declarations
-    events: HashMap<String, EventInfo>,
-    machines: HashMap<String, MachineInfo>,
-    functions: HashMap<String, FunctionInfo>,
-    enums: HashMap<String, EnumInfo>,
-    enum_elements: HashMap<String, String>, // element -> enum name
-    typedefs: HashMap<String, PResolvedType>,
-    interfaces: HashMap<String, Option<PResolvedType>>,
-    event_sets: HashMap<String, Vec<String>>,
-    global_params: HashMap<String, PResolvedType>,
+    events: IndexMap<String, EventInfo>,
+    machines: IndexMap<String, MachineInfo>,
+    functions: IndexMap<String, FunctionInfo>,
+    enums: IndexMap<String, EnumInfo>,
+    enum_elements: IndexMap<String, String>, // element -> enum name
+    typedefs: IndexMap<String, PResolvedType>,
+    interfaces: IndexMap<String, Option<PResolvedType>>,
+    event_sets: IndexMap<String, Vec<String>>,
+    global_params: IndexMap<String, PResolvedType>,
     /// Global function ASTs for purity analysis.
-    global_funs_ast: HashMap<String, FunDecl>,
+    global_funs_ast: IndexMap<String, FunDecl>,
     /// Machine method ASTs, keyed `Machine::name`: with `global_funs_ast`,
     /// what a call or a named entry resolves to.
-    machine_funs_ast: HashMap<String, FunDecl>,
+    machine_funs_ast: IndexMap<String, FunDecl>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -116,17 +120,17 @@ impl<'a> TypeChecker<'a> {
         let mut tc = Self {
             files,
             errors: Vec::new(),
-            events: HashMap::new(),
-            machines: HashMap::new(),
-            functions: HashMap::new(),
-            enums: HashMap::new(),
-            enum_elements: HashMap::new(),
-            typedefs: HashMap::new(),
-            interfaces: HashMap::new(),
-            event_sets: HashMap::new(),
-            global_params: HashMap::new(),
-            global_funs_ast: HashMap::new(),
-            machine_funs_ast: HashMap::new(),
+            events: IndexMap::new(),
+            machines: IndexMap::new(),
+            functions: IndexMap::new(),
+            enums: IndexMap::new(),
+            enum_elements: IndexMap::new(),
+            typedefs: IndexMap::new(),
+            interfaces: IndexMap::new(),
+            event_sets: IndexMap::new(),
+            global_params: IndexMap::new(),
+            global_funs_ast: IndexMap::new(),
+            machine_funs_ast: IndexMap::new(),
         };
 
         // Built-in events
@@ -344,7 +348,7 @@ impl<'a> TypeChecker<'a> {
             fields: Vec::new(),
             functions: Vec::new(),
             observes: m.observes.clone(),
-            state_handlers: HashMap::new(),
+            state_handlers: IndexMap::new(),
             entry_payload: None,
             span: m.span,
         };
