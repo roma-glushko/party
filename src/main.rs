@@ -100,7 +100,23 @@ enum Command {
 
 const SEPARATOR: &str = "----------------------------------------";
 
+/// Rust ignores SIGPIPE, so printing to a pipe whose reader is gone, as in
+/// `party lint . | head`, fails, and `println!` panics on the failure. With the
+/// default action, the system stops Party quietly, as it stops other tools.
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    // SAFETY: no other thread exists yet, and SIG_DFL is SIGPIPE's own default.
+    // `signal` fails only for an invalid signal, so its result needs no check.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_default_sigpipe() {}
+
 fn main() {
+    restore_default_sigpipe();
     let _ = env_logger::try_init();
     let cli = Cli::parse();
 

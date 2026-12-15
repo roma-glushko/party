@@ -504,6 +504,7 @@ dependencies = [
  "clap",
  "env_logger",
  "indexmap",
+ "libc",
  "log",
  "logos",
  "miette",
