@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A typedef of `bool` or `int` is accepted where P requires a `bool` or an `int`: in `assert`, `assume` and `!`, and as a sequence index. Before, Party rejected it, with errors such as "assert condition must be bool".'
-time: 2026-12-15T09:55:01.364259+01:00

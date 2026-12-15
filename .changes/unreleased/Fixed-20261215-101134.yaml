@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`party lint` now checks the parameters of parametric tests: each must be a declared global `param`, assigned once, with values of its type. A `(N wise)` coverage cannot exceed the number of parameters, and an `assume` condition must be a `bool`. Before, these mistakes were accepted.'
-time: 2026-12-15T10:11:34.576191+01:00

@@ -1,3 +1,0 @@
-kind: Fixed
-body: An event raised in a handler function, as in `on E do Handle;`, is now handled. Before, it was ignored.
-time: 2026-12-15T10:11:21.541584+01:00

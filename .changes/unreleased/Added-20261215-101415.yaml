@@ -1,3 +1,0 @@
-kind: Added
-body: '`party verify --strategy pct` explores schedules with probabilistic concurrency testing, like upstream P''s `--sch-pct`. Machines run in priority order, and the priorities change a few times per run (`--priority-changes`, 3 by default). It finds bugs that need one machine to stall while others make progress, such as a slow leader during a failover.'
-time: 2026-12-15T10:14:15.079538+01:00

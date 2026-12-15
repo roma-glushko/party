@@ -1,3 +1,0 @@
-kind: Changed
-body: 'A type that names no declaration, such as a misspelled typedef, is an error, as in P: "could not find enum, typedef, event set, machine, or interface ''X''". Before, Party accepted it as a foreign type.'
-time: 2026-12-15T10:05:48.088125+01:00

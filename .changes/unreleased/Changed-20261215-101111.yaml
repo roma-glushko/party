@@ -1,3 +1,0 @@
-kind: Changed
-body: '`party verify` can now run another machine before every `send` and `new`, as upstream P does, so it finds bugs in which a machine acts in the middle of another machine''s handler. Before, most runs let each handler finish before another machine moved.'
-time: 2026-12-15T10:11:11.852351+01:00

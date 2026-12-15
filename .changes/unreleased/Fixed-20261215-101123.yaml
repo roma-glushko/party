@@ -1,3 +1,0 @@
-kind: Fixed
-body: A `receive` now waits for one of its events, and `party verify` reports a deadlock when no machine can run to send one. Before, the machine went on past the `receive`.
-time: 2026-12-15T10:11:23.550003+01:00
