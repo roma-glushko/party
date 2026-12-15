@@ -42,6 +42,8 @@ machine Node {
       announce eNodeStarted, myId;
     }
 
+    // The previous node may start the election before this node learns its next node.
+    defer eElection;
     on eSetNext do (cfg: (next: machine, initiator: bool)) {
       next = cfg.next;
       // Waking up is spontaneous: election messages from other nodes may arrive first.

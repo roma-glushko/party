@@ -58,6 +58,8 @@ machine Node {
       entriesLeft = 2;
     }
 
+    // A node that already knows its peers may ask this one before it knows its own.
+    defer eRequest;
     on eSetPeers do (ps: set[machine]) {
       peers = ps;
       goto Released;

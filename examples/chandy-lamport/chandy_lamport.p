@@ -54,10 +54,18 @@ machine Branch {
       announce eBranchOpened, (branch = this, balance = balance);
     }
 
+    // Branches that know their peers may send to this one before it knows its own, and
+    // a first marker must be passed on to every peer. Deferring transfers along with
+    // markers keeps each channel in order.
+    defer eMarker, eTransfer;
     on eSetPeers do (ps: set[machine]) {
       peers = ps;
       send this, eTick;
+      goto Banking;
     }
+  }
+
+  state Banking {
     // Transfers are spread over self-sent ticks so that markers can arrive between them.
     on eTick do {
       var payee: machine;
