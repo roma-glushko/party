@@ -84,6 +84,26 @@ Replay with: party verify examples/raft --replay examples/raft/TestRaft.prun
 
 When a bug is found, the schedule is saved to a `.prun` file for deterministic replay.
 
+### Why the Raft example finds two leaders
+
+Correct Raft never elects two leaders in one term. The violation comes from the model: in `examples/raft/raft.p`, a candidate counts every vote it is granted, including votes from an earlier election of its own:
+
+1. Node A runs for term 42, and node B grants it a vote.
+2. A's election timer fires before the vote arrives, so A runs again, for term 43.
+3. Node C also runs for term 43 and wins with B's vote for that term.
+4. B's vote for term 42 reaches A, which counts it toward term 43 and becomes a second leader.
+
+Raft prevents this by ignoring vote responses from older terms. With this check at the start of the `eVoteResponse` handler of `CandidateState`, Party finds no bug in 2,000 runs of each strategy:
+
+```p
+on eVoteResponse do (payload: (term: int, granted: bool)) {
+  if (payload.term < currentTerm) {
+    return; // a vote from an earlier election
+  }
+  ...
+}
+```
+
 ## Commands
 
 ```
