@@ -1,5 +1,5 @@
-//! Which test cases a check runs, the strategies that search them and replay
-//! of what they find.
+//! Which test cases a check runs, the strategies that search them, replay of
+//! what they find, and the coverage `verify` reports.
 
 use std::path::Path;
 
@@ -112,4 +112,112 @@ fn pct_finds_an_ordering_bug_and_its_schedule_replays() {
     let replayed = replay(&program, &schedule);
     assert!(!replayed.replay_diverged, "the replay follows the schedule");
     assert_eq!(replayed.error.as_deref(), Some(error.as_str()));
+}
+
+/// `Failover` is only reachable through `Crash`, which nothing sends.
+const UNREACHED_FAILOVER: &str = r#"
+event Ping;
+event Crash;
+machine Main {
+    start state Idle {
+        entry { send this, Ping; }
+        on Ping goto Busy;
+        on Crash goto Failover;
+    }
+    state Busy { ignore Ping; }
+    state Failover { }
+}
+"#;
+
+#[test]
+fn every_strategy_counts_the_runs_that_reached_each_state_and_handler() {
+    let program = compile(UNREACHED_FAILOVER);
+    for strategy in [
+        Strategy::Hybrid,
+        Strategy::Random,
+        Strategy::Dfs,
+        Strategy::Pct,
+    ] {
+        let config = CheckConfig {
+            strategy,
+            iterations: 10,
+            ..CheckConfig::default()
+        };
+        let result = check_with_config(&program, &config);
+        assert!(result.ok, "{strategy:?}: {:?}", result.error);
+        let coverage = &result.coverage;
+        assert_eq!(
+            coverage.entered("Main", "Idle"),
+            result.runs,
+            "{strategy:?}"
+        );
+        assert_eq!(
+            coverage.entered("Main", "Busy"),
+            result.runs,
+            "{strategy:?}"
+        );
+        assert_eq!(coverage.entered("Main", "Failover"), 0, "{strategy:?}");
+        assert_eq!(
+            coverage.handled("Main", "Idle", "Ping"),
+            result.runs,
+            "{strategy:?}"
+        );
+        assert_eq!(coverage.handled("Main", "Idle", "Crash"), 0, "{strategy:?}");
+    }
+}
+
+#[test]
+fn coverage_report_names_what_no_run_reached() {
+    let program = compile(UNREACHED_FAILOVER);
+    let config = CheckConfig {
+        strategy: Strategy::Random,
+        iterations: 10,
+        ..CheckConfig::default()
+    };
+    let coverage = check_with_config(&program, &config).coverage;
+    assert_eq!(
+        coverage.summary(),
+        "entered 2 of 3 states and ran 1 of 2 event handlers"
+    );
+    assert_eq!(
+        coverage.unreached(),
+        ["Main: on Crash in state Idle", "Main: state Failover"]
+    );
+    assert_eq!(
+        coverage.report(),
+        "Main\n  10  state Idle\n  10    on Ping\n   0    on Crash\n  10  state Busy\n   0  state Failover\n"
+    );
+}
+
+/// Machine `B` belongs to another scenario than `TestA`.
+const TWO_SCENARIOS: &str = r#"
+event Done;
+spec Finished observes Done {
+    start state Waiting { on Done goto Seen; }
+    state Seen { }
+}
+machine A { start state S { entry { announce Done; } } }
+machine B { start state S { } }
+test TestA [main = A]: assert Finished in { A };
+test TestB [main = B]: { B };
+"#;
+
+#[test]
+fn coverage_covers_the_machines_and_monitors_of_the_test_only() {
+    let program = compile(TWO_SCENARIOS);
+    let config = CheckConfig {
+        test_case: Some("TestA".into()),
+        iterations: 4,
+        ..CheckConfig::default()
+    };
+    let coverage = check_with_config(&program, &config).coverage;
+    assert_eq!(
+        coverage.summary(),
+        "entered 3 of 3 states and ran 1 of 1 event handlers"
+    );
+    assert!(
+        coverage.unreached().is_empty(),
+        "{:?}",
+        coverage.unreached()
+    );
 }

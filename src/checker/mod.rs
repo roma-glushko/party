@@ -1,3 +1,4 @@
+pub mod coverage;
 pub mod program;
 pub mod runtime;
 pub mod scheduler;
@@ -8,6 +9,7 @@ pub mod value;
 use std::sync::Arc;
 
 use crate::compiler::CompiledProgram;
+use coverage::Coverage;
 use program::ProgramIndex;
 use runtime::{RunOptions, Runtime};
 use scheduler::{Chooser, DfsScheduler, PctScheduler};
@@ -93,6 +95,8 @@ pub struct CheckResult {
     pub tests: Vec<String>,
     /// Runs executed across all test cases.
     pub runs: usize,
+    /// The states and event handlers those runs reached.
+    pub coverage: Coverage,
     /// Set when a replay asked for choices its schedule does not have, which
     /// happens when the program changed since the schedule was recorded.
     pub replay_diverged: bool,
@@ -165,10 +169,12 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
         };
         for case in &cases {
             result.tests.push(case.name.clone());
+            result.coverage.declare(&index, case);
             if let Err(failure) = check_case(&index, case, config, program, &mut result) {
                 return CheckResult {
                     tests: result.tests,
                     runs: result.runs,
+                    coverage: result.coverage,
                     ..*failure
                 };
             }
@@ -177,7 +183,7 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
     })
 }
 
-/// Runs `case` as `config` says, counting runs in `progress`.
+/// Runs `case` as `config` says, counting runs and coverage in `progress`.
 fn check_case(
     index: &Arc<ProgramIndex>,
     case: &TestCase,
@@ -202,6 +208,7 @@ fn check_case(
         let mut rt = Runtime::with_test(Arc::clone(index), case.clone(), options);
         let outcome = rt.run();
         progress.runs += 1;
+        progress.coverage.add_run(&rt.coverage);
         match outcome {
             Ok(()) => Ok(rt),
             Err(e) => Err(failure(case, &rt, e.message)),
@@ -307,6 +314,7 @@ pub fn replay(program: &CompiledProgram, schedule: &Schedule) -> CheckResult {
             tests: vec![case.name],
             runs: 1,
             replay_diverged: rt.replay_diverged(),
+            ..Default::default()
         }
     })
 }

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use party::checker::coverage::Coverage;
 use party::checker::trace::Schedule;
 use party::checker::{CheckConfig, CheckResult, Strategy};
 use party::compiler::CompiledProgram;
@@ -69,7 +70,8 @@ enum Command {
     ///
     /// On finding a bug, prints a counterexample trace and saves the
     /// schedule to <test>.prun in the project directory for deterministic
-    /// replay.
+    /// replay. Otherwise reports how many states and event handlers the runs
+    /// reached, and names those no run reached.
     ///
     /// Examples:
     ///   party verify myproject/
@@ -101,6 +103,11 @@ enum Command {
         /// Priority changes per run of the 'pct' strategy
         #[arg(long = "priority-changes", default_value_t = CheckConfig::default().priority_changes)]
         priority_changes: usize,
+
+        /// After a clean check, list how many runs reached each state and
+        /// event handler, not only those no run reached
+        #[arg(long = "coverage")]
+        coverage: bool,
 
         /// Replay a saved schedule file (.prun) to reproduce a bug
         /// deterministically. Schedule files are saved when a bug is found.
@@ -150,6 +157,7 @@ fn run(cli: Cli) -> i32 {
             max_steps,
             strategy,
             priority_changes,
+            coverage,
             replay,
         } => {
             let Some(program) = run_compile(&path) else {
@@ -164,13 +172,20 @@ fn run(cli: Cli) -> i32 {
             };
             match replay {
                 Some(schedule) => run_replay(&program, &config, &schedule),
-                None => run_verify(&path, &program, config),
+                None => run_verify(&path, &program, config, coverage),
             }
         }
     }
 }
 
-fn run_verify(path: &Path, program: &CompiledProgram, mut config: CheckConfig) -> i32 {
+/// Checks the selected tests. `full_coverage` lists every state and handler
+/// with the runs that reached it, instead of only the unreached ones.
+fn run_verify(
+    path: &Path,
+    program: &CompiledProgram,
+    mut config: CheckConfig,
+    full_coverage: bool,
+) -> i32 {
     let cases = match party::checker::test_cases(program) {
         Ok(cases) => cases,
         Err(e) => {
@@ -219,6 +234,7 @@ fn run_verify(path: &Path, program: &CompiledProgram, mut config: CheckConfig) -
     );
     if result.ok {
         println!("... Found 0 bugs.");
+        report_coverage(&result.coverage, full_coverage);
         println!("{SEPARATOR}");
         return 0;
     }
@@ -240,6 +256,24 @@ fn run_verify(path: &Path, program: &CompiledProgram, mut config: CheckConfig) -
     }
     println!("{SEPARATOR}");
     1
+}
+
+fn report_coverage(coverage: &Coverage, full: bool) {
+    println!("... Coverage: {}.", coverage.summary());
+    if full {
+        println!("... Runs that reached each state and event handler:");
+        for line in coverage.report().lines() {
+            println!("  {line}");
+        }
+        return;
+    }
+    let unreached = coverage.unreached();
+    if !unreached.is_empty() {
+        println!("... No run reached:");
+        for site in unreached {
+            println!("  {site}");
+        }
+    }
 }
 
 fn run_replay(program: &CompiledProgram, config: &CheckConfig, file: &Path) -> i32 {

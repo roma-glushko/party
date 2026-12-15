@@ -16,6 +16,7 @@ use crate::compiler::errors::offset_to_line_col;
 use crate::compiler::formatter::format_expr;
 use crate::compiler::token::Span;
 
+use super::coverage::Coverage;
 use super::program::ProgramIndex;
 use super::scheduler::{Chooser, Replay};
 use super::testcase::TestCase;
@@ -145,6 +146,7 @@ pub struct Runtime {
     cut_short: bool,
     files: Arc<[SourceFile]>,
     pub tracer: Tracer,
+    pub coverage: Coverage,
 }
 
 impl Runtime {
@@ -176,6 +178,7 @@ impl Runtime {
             cut_short: false,
             files: options.files,
             tracer: Tracer::new(),
+            coverage: Coverage::default(),
             index,
             test,
         };
@@ -561,7 +564,12 @@ impl Runtime {
                 ));
             };
 
-            match find_handler(state, &event) {
+            let handler = find_handler(state, &event);
+            if let Some(Handler::Do(_) | Handler::Goto(_)) = handler {
+                let inst = &self.instances[id];
+                self.coverage.handle(&inst.machine, &inst.state, &event);
+            }
+            match handler {
                 Some(Handler::Do(on)) => {
                     let result = match (&on.anon_handler, &on.fun_name) {
                         (Some(h), _) => self.run_anon(id, h, payload),
@@ -688,6 +696,8 @@ impl Runtime {
 
     /// Runs the current state's entry handler.
     fn enter_state(&mut self, id: usize, payload: Option<PValue>) -> Exec<Entered> {
+        let inst = &self.instances[id];
+        self.coverage.enter(&inst.machine, &inst.state);
         let index = Arc::clone(&self.index);
         let entry = state_in(&index, &self.instances[id]).and_then(|s| {
             s.items.iter().find_map(|item| match item {
