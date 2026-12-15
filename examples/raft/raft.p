@@ -117,6 +117,9 @@ machine RaftNode {
       send timer, eTimeout;
     }
 
+    // Raft also ignores responses from older terms (payload.term < currentTerm).
+    // Without that check, a candidate counts votes from its earlier elections,
+    // which is how `party verify` finds two leaders in one term (see README.md).
     on eVoteResponse do (payload: (term: int, granted: bool)) {
       if (payload.term > currentTerm) {
         currentTerm = payload.term;
