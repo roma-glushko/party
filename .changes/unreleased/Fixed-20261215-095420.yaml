@@ -1,0 +1,3 @@
+kind: Fixed
+body: Compile errors come in the same order on every run. Before, the type errors of the same program came in a different order from one run to the next.
+time: 2026-12-15T09:54:20.083408+01:00

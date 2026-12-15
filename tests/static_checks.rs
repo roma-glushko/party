@@ -450,3 +450,31 @@ fn spec_monitor_calling_a_recursive_function_is_checked_once_per_call_chain() {
         "cannot send events (in function 'notify_all' called from S)",
     );
 }
+
+#[test]
+fn errors_come_in_declaration_order_on_every_run() {
+    // Within a check, errors about machines and states follow the source, so a
+    // program gets the same errors in the same order every time.
+    let source = "
+        event eX;
+        machine A { state S { } }
+        machine B { start state S { on eNope goto T; } }
+        machine C { state S { } }
+        machine D { start state S { on eX goto Gone; } state T { defer eMissing; } }
+        machine E { state S { } }
+        machine F { state S { } }
+    ";
+    let expected = [
+        "machine 'A' does not have a start state",
+        "state 'T' referenced in transition from 'S' on event 'eNope' does not exist in machine 'B'",
+        "machine 'C' does not have a start state",
+        "state 'Gone' referenced in transition from 'S' on event 'eX' does not exist in machine 'D'",
+        "machine 'E' does not have a start state",
+        "machine 'F' does not have a start state",
+        "unknown event 'eNope' in handler of state 'S' in machine 'B'",
+        "unknown event 'eMissing' in defer of state 'T' in machine 'D'",
+    ];
+    for _ in 0..5 {
+        assert_eq!(errors(&[source]), expected);
+    }
+}
