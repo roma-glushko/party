@@ -3,11 +3,12 @@ pub mod errors;
 pub mod formatter;
 pub mod lexer;
 pub mod parser;
+pub mod project;
 pub mod token;
 pub mod typecheck;
 pub mod types;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use errors::CompileError;
 
@@ -17,23 +18,18 @@ pub struct CompiledProgram {
     pub programs: Vec<ast::Program>,
 }
 
-/// Compile all .p files in a directory into a program.
-pub fn compile(test_dir: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
+/// Compile the program at `path`: a P project (a `.pproj` file, or a directory
+/// holding one) or a directory of `.p` files.
+pub fn compile(path: &Path) -> Result<CompiledProgram, Vec<CompileError>> {
+    let files = project::source_files(path).map_err(|e| vec![e])?;
+    compile_files(&files)
+}
+
+/// Compile the program made of these source files.
+pub fn compile_files(files: &[PathBuf]) -> Result<CompiledProgram, Vec<CompileError>> {
     let mut sources = Vec::new();
-    if test_dir.is_dir() {
-        for entry in std::fs::read_dir(test_dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "p") && !is_hidden(&path) {
-                let content = read_source(&path).map_err(|e| vec![e])?;
-                sources.push((path, content));
-            }
-        }
-    }
-    if sources.is_empty() {
-        return Err(vec![CompileError::new(format!(
-            "No .p files found in {}",
-            test_dir.display()
-        ))]);
+    for path in files {
+        sources.push((path.clone(), read_source(path).map_err(|e| vec![e])?));
     }
 
     // Phase 1: Lex all sources
@@ -88,12 +84,4 @@ fn read_source(path: &Path) -> Result<String, CompileError> {
         .map_err(|e| CompileError::new(format!("cannot read {}: {e}", path.display())))?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     Ok(String::from_utf8_lossy(bytes).into_owned())
-}
-
-/// Hidden files, such as the `._name.p` metadata macOS leaves next to a copied
-/// file, are not sources: P skips them too.
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
 }

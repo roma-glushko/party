@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -223,26 +223,35 @@ fn main() {
     }
 }
 
-fn run_compile(path: &PathBuf) -> party::compiler::CompiledProgram {
-    let dir = resolve_project_path(path);
-    println!("{SEPARATOR}");
-    println!("==== Loading project: {}", dir.display());
+fn run_compile(path: &Path) -> party::compiler::CompiledProgram {
+    use party::compiler::project;
 
-    // List .p files
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "p") {
-                println!("....... includes p file: {}", p.display());
-            }
-        }
+    if path.is_dir() {
+        println!(".. Searching for a P project file *.pproj locally in the current folder");
+    }
+    let project_file = project::project_file(path);
+    if let Some(project_file) = &project_file {
+        println!(".. Found P project file: {}", project_file.display());
+    }
+    println!("{SEPARATOR}");
+    match &project_file {
+        Some(project_file) => println!("==== Loading project file: {}", project_file.display()),
+        None => println!("==== Loading project: {}", path.display()),
+    }
+    let files = project::source_files(path).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        println!("{SEPARATOR}");
+        std::process::exit(1);
+    });
+    for file in &files {
+        println!("....... includes p file: {}", file.display());
     }
     println!("{SEPARATOR}");
 
     println!("Parsing ...");
     println!("Type checking ...");
     let start = Instant::now();
-    match party::compiler::compile(&dir) {
+    match party::compiler::compile_files(&files) {
         Ok(program) => {
             let elapsed = start.elapsed();
             println!("No errors found.  [done in {:.2}s]", elapsed.as_secs_f64());
@@ -256,30 +265,6 @@ fn run_compile(path: &PathBuf) -> party::compiler::CompiledProgram {
             println!("{SEPARATOR}");
             std::process::exit(1);
         }
-    }
-}
-
-fn resolve_project_path(path: &PathBuf) -> PathBuf {
-    if path.is_dir() {
-        // Look for .pproj file in directory
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "pproj") {
-                    println!(
-                        ".. Searching for a P project file *.pproj locally in the current folder"
-                    );
-                    println!(".. Found P project file: {}", p.display());
-                    return path.clone();
-                }
-            }
-        }
-        path.clone()
-    } else if path.extension().is_some_and(|e| e == "pproj") {
-        println!(".. Found P project file: {}", path.display());
-        path.parent().unwrap_or(path).to_path_buf()
-    } else {
-        path.clone()
     }
 }
 
