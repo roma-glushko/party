@@ -613,3 +613,51 @@ fn typedef_that_names_itself_is_rejected() {
         assert_single_error(&[&program], "circular type definition");
     }
 }
+
+// ---- Typedefs: an alias stands for its type ----
+
+#[test]
+fn aliases_of_bool_and_int_are_accepted_where_those_are_required() {
+    // The shape of upstream's Tutorial/6_Raft, which indexes with `type LogIndex = int;`.
+    assert_ok(&["
+        type Flag = bool;
+        type Index = int;
+        machine Main {
+            var f: Flag;
+            var i: Index;
+            var s: seq[int];
+            start state S {
+                entry {
+                    s += (0, 1);
+                    assert f, \"f\";
+                    assume !f;
+                    i = s[i];
+                }
+            }
+        }
+    "]);
+}
+
+#[test]
+fn aliases_of_other_types_are_still_rejected_there() {
+    let errs = errors(&["
+        type Index = int;
+        type Name = string;
+        machine Main {
+            var i: Index;
+            var n: Name;
+            var b: bool;
+            var s: seq[int];
+            start state S { entry { assert i; assume n; i = s[n]; b = !i; } }
+        }
+    "]);
+    assert_eq!(
+        errs,
+        [
+            "assert condition must be bool",
+            "assume condition must be bool",
+            "sequence index must be int, got Name",
+            "unary '!' requires bool, got Index",
+        ]
+    );
+}

@@ -1122,7 +1122,7 @@ impl<'a> TypeChecker<'a> {
                 message,
                 span,
             } => {
-                let ty = self.infer_expr_type(expr, ctx, locals);
+                let ty = self.infer_expr_type(expr, ctx, locals).canonicalize();
                 if ty != PResolvedType::Bool
                     && ty != PResolvedType::Any
                     && ty != PResolvedType::Void
@@ -1138,7 +1138,7 @@ impl<'a> TypeChecker<'a> {
                 message,
                 span,
             } => {
-                let ty = self.infer_expr_type(expr, ctx, locals);
+                let ty = self.infer_expr_type(expr, ctx, locals).canonicalize();
                 if ty != PResolvedType::Bool
                     && ty != PResolvedType::Any
                     && ty != PResolvedType::Void
@@ -1869,7 +1869,10 @@ impl<'a> TypeChecker<'a> {
                 let idx_ty = self.infer_expr_type(index, ctx, locals);
                 match base_ty.canonicalize() {
                     PResolvedType::Seq(elem) => {
-                        if idx_ty != PResolvedType::Int && idx_ty != PResolvedType::Any {
+                        if !matches!(
+                            idx_ty.canonicalize(),
+                            PResolvedType::Int | PResolvedType::Any
+                        ) {
                             self.err(format!("sequence index must be int, got {idx_ty}"), *span);
                         }
                         *elem
@@ -2008,7 +2011,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Not(inner, span) => {
                 let ty = self.infer_expr_type(inner, ctx, locals);
-                if ty != PResolvedType::Bool && ty != PResolvedType::Any {
+                if !matches!(ty.canonicalize(), PResolvedType::Bool | PResolvedType::Any) {
                     self.err(format!("unary '!' requires bool, got {ty}"), *span);
                 }
                 PResolvedType::Bool
