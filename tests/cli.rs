@@ -68,6 +68,52 @@ fn verify_prints_the_seed_of_its_random_choices() {
     );
 }
 
+/// Main tosses one coin, so the test has two schedules.
+const ONE_COIN: &str = r#"
+machine Main {
+    start state Toss {
+        entry { if ($) { goto Heads; } else { goto Tails; } }
+    }
+    state Heads { }
+    state Tails { }
+}
+test TestCoin [main = Main]: { Main };
+"#;
+
+#[test]
+fn verify_says_when_dfs_explored_every_schedule() {
+    let stdout = verify("dfs-every-schedule", ONE_COIN, &["--strategy", "dfs"]);
+    assert!(
+        stdout.contains(
+            "... Found 0 bugs.\n\
+             ... DFS explored all 2 schedules of TestCoin.\n\
+             ... In these schedules, a handler paused at a send, new or receive goes on only \
+             after the handlers that ran meanwhile have finished. Upstream P also runs schedules \
+             that switch between unfinished handlers.\n"
+        ),
+        "{stdout}"
+    );
+
+    // A program without choices has a single schedule.
+    let stdout = verify(
+        "dfs-one-schedule",
+        "machine Main { start state Idle { } }",
+        &["--strategy", "dfs"],
+    );
+    assert!(
+        stdout.contains("... DFS explored the one schedule of Main.\n"),
+        "{stdout}"
+    );
+
+    // One run is not every schedule.
+    let stdout = verify("dfs-one-run", ONE_COIN, &["--strategy", "dfs", "-i", "1"]);
+    assert!(!stdout.contains("DFS explored"), "{stdout}");
+
+    // The only schedule stops at the step limit, so DFS did not see its end.
+    let stdout = verify("dfs-step-limit", PING_FOREVER, &["--strategy", "dfs"]);
+    assert!(!stdout.contains("DFS explored"), "{stdout}");
+}
+
 /// Two clients call a server with a send, then a receive. A run stalls when
 /// the server, about to reply to one client, lets the other client run: that
 /// client sends its request and waits for the reply, and the server can

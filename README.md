@@ -141,6 +141,16 @@ A liveness bug is reported when a monitor stays in a hot state for more than hal
 
 `dfs` and `pct` runs are not fair: a machine can wait for as long as others keep running. So these strategies report a hot monitor only when the program stops while the monitor is hot. Check liveness with `hybrid` or `random`.
 
+When depth-first exploration runs every schedule of a test case to its end, with no run stopped early, `verify` says so after a clean check:
+
+```
+... Found 0 bugs.
+... DFS explored all 923 schedules of TestCrossing.
+... In these schedules, a handler paused at a send, new or receive goes on only after the handlers that ran meanwhile have finished. Upstream P also runs schedules that switch between unfinished handlers.
+```
+
+No schedule that Party can run then has a bug. That does not yet prove the test has none. In `TestCrossing`, two machines each send two events to a third machine from one handler, and only upstream P can deliver them alternately: a1, b1, a2, b2. Party cannot reach a bug that needs such an order. The same limit makes some runs stop in a `receive` (see [Runs that end early](#runs-that-end-early)).
+
 ### Coverage
 
 A clean check says nothing about states that no run reached. After a clean check, `verify` counts the states and event handlers of the test's machines and monitors that some run reached, and names those that no run reached. Here is the output for the `tcSingleClientNoFailure` test of upstream P's two-phase commit tutorial:

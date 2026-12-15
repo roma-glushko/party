@@ -106,11 +106,21 @@ pub struct CheckResult {
     pub runs_at_step_limit: usize,
     /// Runs that stalled in a `receive` (`CutShort::Stalled`).
     pub stalled_runs: usize,
+    /// The test cases whose every schedule DFS ran to its end.
+    pub exhausted: Vec<Exhausted>,
     /// The states and event handlers those runs reached.
     pub coverage: Coverage,
     /// Set when a replay asked for choices its schedule does not have, which
     /// happens when the program changed since the schedule was recorded.
     pub replay_diverged: bool,
+}
+
+/// A test case whose every schedule DFS ran to its end, with none cut short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exhausted {
+    pub test: String,
+    /// How many schedules the test case has: one run each.
+    pub schedules: usize,
 }
 
 impl CheckResult {
@@ -190,6 +200,7 @@ pub fn check_with_config(program: &CompiledProgram, config: &CheckConfig) -> Che
                     runs: result.runs,
                     runs_at_step_limit: result.runs_at_step_limit,
                     stalled_runs: result.stalled_runs,
+                    exhausted: result.exhausted,
                     coverage: result.coverage,
                     ..*failure
                 };
@@ -250,16 +261,12 @@ fn check_case(
             dfs.mark_truncated();
         }
         if !dfs.prepare_for_next_iteration() {
-            log::debug!(
-                "{}: DFS explored all schedules in {} runs{}",
-                case.name,
-                i + 1,
-                if dfs.is_complete() {
-                    ""
-                } else {
-                    " (paths cut at the step or depth limit)"
-                }
-            );
+            if dfs.is_complete() {
+                progress.exhausted.push(Exhausted {
+                    test: case.name.clone(),
+                    schedules: i + 1,
+                });
+            }
             break;
         }
     }

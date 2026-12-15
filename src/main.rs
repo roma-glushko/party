@@ -243,6 +243,7 @@ fn run_verify(
     );
     if result.ok {
         println!("... Found 0 bugs.");
+        report_exhausted(&result);
         report_cut_short(&result, config.max_steps);
         report_coverage(&result.coverage, full_coverage);
         println!("{SEPARATOR}");
@@ -266,6 +267,24 @@ fn run_verify(
     }
     println!("{SEPARATOR}");
     1
+}
+
+/// Names the test cases whose every schedule DFS ran to its end. Party's
+/// schedules are not all of P's, so the report says which ones it covers.
+fn report_exhausted(result: &CheckResult) {
+    for exhausted in &result.exhausted {
+        match exhausted.schedules {
+            1 => println!("... DFS explored the one schedule of {}.", exhausted.test),
+            n => println!("... DFS explored all {n} schedules of {}.", exhausted.test),
+        }
+    }
+    if !result.exhausted.is_empty() {
+        println!(
+            "... In these schedules, a handler paused at a send, new or receive goes on only after \
+             the handlers that ran meanwhile have finished. Upstream P also runs schedules that \
+             switch between unfinished handlers."
+        );
+    }
 }
 
 /// Counts the runs that stopped before the program finished, which a clean

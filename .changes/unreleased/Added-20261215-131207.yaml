@@ -1,0 +1,3 @@
+kind: Added
+body: When the depth-first runs of `party verify` go through every schedule of a test case, a clean check now says so, as in "DFS explored all 2 schedules of TestCoin". A second line notes that Party resumes a paused handler only after the handlers that ran meanwhile finish, so upstream P can run schedules that these do not include. Before, only the debug log (`RUST_LOG=debug`) said that DFS had finished.
+time: 2026-12-15T13:12:07.13879+01:00
