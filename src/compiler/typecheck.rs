@@ -45,7 +45,6 @@ struct MachineInfo {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct StateHandlerInfo {
-    entry_param_type: Option<PResolvedType>,
     entry: EntryDecl,
     handlers: Vec<(String, HandlerKind)>, // event name -> kind
     deferred: Vec<String>,
@@ -113,6 +112,9 @@ struct TypeChecker<'a> {
     /// Machine method ASTs, keyed `Machine::name`: with `global_funs_ast`,
     /// what a call or a named entry resolves to.
     machine_funs_ast: IndexMap<String, FunDecl>,
+    /// Names of machines, spec machines and interfaces, declared before any type
+    /// is resolved so that a type can name one declared after it.
+    permission_names: HashSet<String>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -131,6 +133,7 @@ impl<'a> TypeChecker<'a> {
             global_params: IndexMap::new(),
             global_funs_ast: IndexMap::new(),
             machine_funs_ast: IndexMap::new(),
+            permission_names: HashSet::new(),
         };
 
         // Built-in events
@@ -159,54 +162,28 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check(&mut self, programs: &[Program]) -> Result<(), Vec<CompileError>> {
-        // Phase 1: Register all declarations (stubs)
+        // Phase 1: Register all declarations. As in P, a type may name a declaration
+        // that comes after it, or is in another file: first every name a type can
+        // refer to is declared and every typedef resolved, then the declarations
+        // that use types are registered.
+        let mut typedefs = IndexMap::new();
+        for prog in programs {
+            for decl in &prog.decls {
+                self.declare_type_name(decl, &mut typedefs);
+            }
+        }
+        self.resolve_typedefs(&typedefs);
         for prog in programs {
             for decl in &prog.decls {
                 self.register_decl(decl);
             }
         }
+        self.resolve_entry_payloads();
 
         // Phase 1b: Check for duplicate fields in named tuple types
         for prog in programs {
             for decl in &prog.decls {
                 self.check_named_tuple_fields(decl);
-            }
-        }
-
-        // Phase 2: Resolve type references in declarations
-        self.resolve_typedefs();
-
-        // Phase 2b: Re-resolve event payload types (events declared before typedefs
-        // may have Foreign("TUP") instead of the actual typedef)
-        let event_names: Vec<String> = self.events.keys().cloned().collect();
-        for name in event_names {
-            if let Some(info) = self.events.get(&name).cloned()
-                && let Some(ref payload) = info.payload
-                && matches!(payload, PResolvedType::Foreign(_))
-            {
-                // Re-resolve using updated typedefs
-                // Find the original AST type to re-resolve
-                // Simple approach: if it's Foreign("X") and we now have typedef "X", update
-                if let PResolvedType::Foreign(tname) = payload {
-                    if let Some(resolved) = self.typedefs.get(tname) {
-                        self.events.insert(
-                            name,
-                            EventInfo {
-                                payload: Some(PResolvedType::TypeDef(
-                                    tname.clone(),
-                                    Box::new(resolved.clone()),
-                                )),
-                            },
-                        );
-                    } else if self.enums.contains_key(tname) {
-                        self.events.insert(
-                            name,
-                            EventInfo {
-                                payload: Some(PResolvedType::Enum(tname.clone())),
-                            },
-                        );
-                    }
-                }
             }
         }
 
@@ -255,35 +232,8 @@ impl<'a> TypeChecker<'a> {
                 let payload = e.payload.as_ref().map(|t| self.resolve_type(t));
                 self.events.insert(e.name.clone(), EventInfo { payload });
             }
-            TopDecl::EnumTypeDef(e) => {
-                if self.enums.contains_key(&e.name) {
-                    self.err(format!("duplicate enum declaration '{}'", e.name), e.span);
-                    return;
-                }
-                let elements: Vec<String> = e.elements.iter().map(|el| el.name.clone()).collect();
-                for el in &elements {
-                    if self.enum_elements.contains_key(el) {
-                        self.err(format!("duplicate enum element '{el}'"), e.span);
-                    }
-                    self.enum_elements.insert(el.clone(), e.name.clone());
-                }
-                self.enums.insert(e.name.clone(), EnumInfo { elements });
-            }
-            TopDecl::TypeDef(td) => {
-                if td.name.starts_with('_') {
-                    return; // Skip PVerifier placeholder decls
-                }
-                let resolved = td.ty.as_ref().map(|t| self.resolve_type(t));
-                match resolved {
-                    Some(ty) => {
-                        self.typedefs.insert(td.name.clone(), ty);
-                    }
-                    None => {
-                        // Foreign type
-                        self.typedefs
-                            .insert(td.name.clone(), PResolvedType::Foreign(td.name.clone()));
-                    }
-                }
+            TopDecl::EnumTypeDef(_) | TopDecl::TypeDef(_) => {
+                // Declared before everything else: see declare_type_name.
             }
             TopDecl::EventSetDecl(es) => {
                 self.event_sets.insert(es.name.clone(), es.events.clone());
@@ -329,6 +279,106 @@ impl<'a> TypeChecker<'a> {
             TopDecl::ModuleDecl(_) | TopDecl::ImplementationDecl(_) => {
                 // Handled elsewhere or skipped
             }
+        }
+    }
+
+    /// Declares what `decl` names if a type can refer to it: an enum (with its
+    /// elements), a typedef (resolved later, in `resolve_typedefs`), a machine or
+    /// an interface.
+    fn declare_type_name<'p>(
+        &mut self,
+        decl: &'p TopDecl,
+        typedefs: &mut IndexMap<String, &'p TypeDefDecl>,
+    ) {
+        match decl {
+            TopDecl::EnumTypeDef(e) => {
+                if self.enums.contains_key(&e.name) {
+                    self.err(format!("duplicate enum declaration '{}'", e.name), e.span);
+                    return;
+                }
+                let elements: Vec<String> = e.elements.iter().map(|el| el.name.clone()).collect();
+                for el in &elements {
+                    if self.enum_elements.contains_key(el) {
+                        self.err(format!("duplicate enum element '{el}'"), e.span);
+                    }
+                    self.enum_elements.insert(el.clone(), e.name.clone());
+                }
+                self.enums.insert(e.name.clone(), EnumInfo { elements });
+            }
+            TopDecl::TypeDef(td) => {
+                if td.name.starts_with('_') {
+                    return; // Skip PVerifier placeholder decls
+                }
+                typedefs.insert(td.name.clone(), td);
+            }
+            TopDecl::MachineDecl(m) | TopDecl::SpecMachineDecl(m) => {
+                self.permission_names.insert(m.name.clone());
+            }
+            TopDecl::InterfaceDecl(i) => {
+                self.permission_names.insert(i.name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolves every typedef, each after the typedefs it names, as P resolves a
+    /// typedef where it is first named. A typedef that names itself, directly or
+    /// through others, is an error, as in P.
+    fn resolve_typedefs(&mut self, decls: &IndexMap<String, &TypeDefDecl>) {
+        let mut in_progress = Vec::new();
+        for name in decls.keys() {
+            self.resolve_typedef(name, decls, &mut in_progress);
+        }
+    }
+
+    fn resolve_typedef(
+        &mut self,
+        name: &str,
+        decls: &IndexMap<String, &TypeDefDecl>,
+        in_progress: &mut Vec<String>,
+    ) {
+        if self.typedefs.contains_key(name) {
+            return;
+        }
+        let td = decls[name];
+        let Some(ty) = &td.ty else {
+            self.typedefs
+                .insert(name.to_string(), PResolvedType::Foreign(name.to_string()));
+            return;
+        };
+        in_progress.push(name.to_string());
+        let mut names = Vec::new();
+        named_types(ty, &mut names);
+        for named in names {
+            if in_progress.contains(&named) {
+                self.err(
+                    format!("circular type definition involving '{named}'"),
+                    td.span,
+                );
+            } else if decls.contains_key(&named) {
+                self.resolve_typedef(&named, decls, in_progress);
+            }
+        }
+        in_progress.pop();
+        let resolved = self.resolve_type(ty);
+        self.typedefs.insert(name.to_string(), resolved);
+    }
+
+    /// What `new M(…)` passes is what the entry of M's start state takes. The
+    /// entry may name a function declared after the machine, so this is worked
+    /// out once every declaration is registered.
+    fn resolve_entry_payloads(&mut self) {
+        let names: Vec<String> = self.machines.keys().cloned().collect();
+        for name in names {
+            let machine = &self.machines[&name];
+            let payload = machine
+                .start_state
+                .as_ref()
+                .and_then(|start| machine.state_handlers.get(start))
+                .and_then(|state| self.entry_param_types(&name, &state.entry))
+                .and_then(|params| params.into_iter().next());
+            self.machines[&name].entry_payload = payload.clone();
+            self.interfaces.insert(name, payload);
         }
     }
 
@@ -405,23 +455,14 @@ impl<'a> TypeChecker<'a> {
             info.state_handlers.insert(state.name.clone(), handler_info);
         }
 
-        // Determine entry payload from start state
-        if let Some(start_name) = &info.start_state
-            && let Some(sh) = info.state_handlers.get(start_name)
-        {
-            info.entry_payload = sh.entry_param_type.clone();
-        }
-
-        // Also register as an interface
-        self.interfaces
-            .insert(m.name.clone(), info.entry_payload.clone());
+        // Also register as an interface; its payload is set by resolve_entry_payloads.
+        self.interfaces.insert(m.name.clone(), None);
 
         self.machines.insert(m.name.clone(), info);
     }
 
     fn build_state_handler_info(&mut self, state: &StateDecl, machine: &str) -> StateHandlerInfo {
         let mut info = StateHandlerInfo {
-            entry_param_type: None,
             entry: EntryDecl::Inline(None),
             handlers: Vec::new(),
             deferred: Vec::new(),
@@ -435,20 +476,11 @@ impl<'a> TypeChecker<'a> {
             match item {
                 StateBodyItem::Entry(ee) => {
                     if let Some(handler) = &ee.anon_handler {
-                        if let Some(param) = &handler.param {
-                            info.entry_param_type = Some(self.resolve_type(&param.ty));
-                        }
                         info.entry =
                             EntryDecl::Inline(handler.param.as_ref().map(|p| p.ty.clone()));
                     }
-                    // Also check named entry function's parameter
                     if let Some(fun_name) = &ee.fun_name {
                         info.entry = EntryDecl::Named(fun_name.clone());
-                        if let Some(fi) = self.functions.get(fun_name)
-                            && let Some((_, ty)) = fi.params.first()
-                        {
-                            info.entry_param_type = Some(ty.clone());
-                        }
                     }
                 }
                 StateBodyItem::Exit(_) => {}
@@ -646,7 +678,7 @@ impl<'a> TypeChecker<'a> {
                     PResolvedType::TypeDef(name.clone(), Box::new(resolved.clone()))
                 } else if self.enums.contains_key(name) {
                     PResolvedType::Enum(name.clone())
-                } else if self.machines.contains_key(name) || self.interfaces.contains_key(name) {
+                } else if self.permission_names.contains(name) {
                     PResolvedType::Permission(name.clone())
                 } else {
                     // Unknown type — could be forward reference, treat as named
@@ -677,29 +709,6 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
-            }
-        }
-    }
-
-    fn resolve_typedefs(&mut self) {
-        // Check for circular typedefs
-        for name in self.typedefs.keys().cloned().collect::<Vec<_>>() {
-            let mut visited = HashSet::new();
-            let mut current = name.clone();
-            loop {
-                if !visited.insert(current.clone()) {
-                    self.errors.push(CompileError::new(format!(
-                        "circular type definition involving '{name}'"
-                    )));
-                    break;
-                }
-                if let Some(PResolvedType::TypeDef(_, inner)) = self.typedefs.get(&current)
-                    && let PResolvedType::TypeDef(next, _) = inner.as_ref()
-                {
-                    current = next.clone();
-                    continue;
-                }
-                break;
             }
         }
     }
@@ -2488,6 +2497,25 @@ fn can_check_argument(expected: &PResolvedType, actual: &PResolvedType) -> bool 
                 PResolvedType::Any | PResolvedType::Void | PResolvedType::Foreign(_)
             )
         })
+}
+
+/// The type names `ty` mentions, each once, in order.
+fn named_types(ty: &PType, names: &mut Vec<String>) {
+    match ty {
+        PType::Named(name) => {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        PType::Seq(inner) | PType::Set(inner) => named_types(inner, names),
+        PType::Map(key, value) => {
+            named_types(key, names);
+            named_types(value, names);
+        }
+        PType::Tuple(types) => types.iter().for_each(|t| named_types(t, names)),
+        PType::NamedTuple(fields) => fields.iter().for_each(|(_, t)| named_types(t, names)),
+        _ => {}
+    }
 }
 
 /// Whether `ty`, or a type inside it, satisfies `pred`.

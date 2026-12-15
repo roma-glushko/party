@@ -1,0 +1,3 @@
+kind: Changed
+body: A typedef that refers to itself, directly or through other typedefs, is an error, as in P. Before, Party accepted it.
+time: 2026-12-15T09:54:28.537151+01:00
