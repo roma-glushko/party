@@ -106,6 +106,7 @@ party verify <path> --replay f.prun  Replay a saved schedule
 | `-s, --max-steps <n>` | 3000 | Scheduling steps per run |
 | `--strategy <name>` | `hybrid` | How runs choose interleavings: `hybrid`, `random`, `dfs` or `pct` |
 | `--priority-changes <n>` | 3 | Priority changes per run of the `pct` strategy |
+| `--coverage` | | List how many runs reached each state and event handler |
 | `--replay <file>` | | Replay a saved `.prun` schedule |
 
 A liveness bug is reported when a monitor stays in a hot state for more than half of `-s` steps. Upstream P allows up to 100,000 steps in the runs that check liveness, so a model that needs many steps to make progress can be reported as stuck when it is only slow. Before trusting a liveness report, check whether it persists with a larger `-s`.
@@ -118,6 +119,22 @@ A liveness bug is reported when a monitor stays in a hot state for more than hal
 - **`pct`**: probabilistic concurrency testing, like upstream P's `--sch-pct`. Machines run in priority order, and the priorities change a few times per run. PCT finds bugs that need one machine to stall while others make progress, such as a slow leader during a failover. In a test whose bug needs one machine to stall for 50 steps, `pct` found the bug in 17 of 20 checks of 100 runs, while `hybrid` and `random` found it in none.
 
 `dfs` and `pct` runs are not fair: a machine can wait for as long as others keep running. So these strategies report a hot monitor only when the program stops while the monitor is hot. Check liveness with `hybrid` or `random`.
+
+### Coverage
+
+A clean check says nothing about states that no run reached. After a clean check, `verify` counts the states and event handlers of the test's machines and monitors that some run reached, and names those that no run reached. Here is the output for the `tcSingleClientNoFailure` test of upstream P's two-phase commit tutorial:
+
+```
+... Found 0 bugs.
+... Coverage: entered 12 of 14 states and ran 13 of 16 event handlers.
+... No run reached:
+  Coordinator: on eReadTransReq in state WaitForPrepareResponses
+  Participant: on eShutDown in state WaitForRequests
+  FailureInjector: state Init
+  FailureInjector: state FailOneNode
+```
+
+The test never creates its failure injector, so it checks nothing about failures. `--coverage` lists every state and event handler with the number of runs that reached it.
 
 ## Examples
 
@@ -143,6 +160,7 @@ Except for `elevator` and `raft`, each example's header ends with "Try breaking 
 - **Catch bugs before production** — Finds race conditions, deadlocks, and protocol violations that tests miss
 - **See exactly what went wrong** — Counterexample traces show the step-by-step interleaving that triggered the bug
 - **Reproduce any bug on demand** — Schedules are saved to `.prun` files for deterministic replay, every time
+- **Know what a clean check covered** — Coverage reports name the states and event handlers that no run reached
 - **Fast feedback loop** — Lint catches type errors and spec violations instantly, before model checking
 - **Clean code, enforced** — Auto-formatter with `--check` mode for CI, consistent style across your team
 - **Safety and liveness** — Verify both "bad things never happen" and "good things eventually happen"

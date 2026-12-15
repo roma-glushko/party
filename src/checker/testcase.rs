@@ -16,6 +16,8 @@ pub struct TestCase {
     /// Name of the test declaration the case comes from.
     pub declaration: String,
     pub main: String,
+    /// The machines of the test's module, main included, in declaration order.
+    pub machines: Vec<String>,
     /// Spec monitors attached to the run, in declaration order.
     pub monitors: Vec<String>,
     /// Interface name -> implementing machine.
@@ -37,6 +39,12 @@ impl TestCase {
             name: "Main".to_string(),
             declaration: "Main".to_string(),
             main: "Main".to_string(),
+            machines: index
+                .machines
+                .values()
+                .filter(|m| !m.is_spec)
+                .map(|m| m.name.clone())
+                .collect(),
             monitors: index.spec_names(),
             bindings: HashMap::new(),
             params: Vec::new(),
@@ -124,19 +132,23 @@ fn module_case(
 
     let mut info = ModuleInfo::default();
     info.collect(index, module);
+    info.machines.insert(main.clone());
     // Declaration order keeps monitor creation, and so observation order, stable.
-    let monitors = index
-        .machines
-        .values()
-        .filter(|m| m.is_spec && info.asserted.contains(&m.name))
-        .map(|m| m.name.clone())
-        .collect();
+    let in_declaration_order = |names: &BTreeSet<String>, specs: bool| {
+        index
+            .machines
+            .values()
+            .filter(|m| m.is_spec == specs && names.contains(&m.name))
+            .map(|m| m.name.clone())
+            .collect()
+    };
 
     Ok(TestCase {
         name: name.to_string(),
         declaration: name.to_string(),
         main,
-        monitors,
+        machines: in_declaration_order(&info.machines, false),
+        monitors: in_declaration_order(&info.asserted, true),
         bindings: info.bindings,
         params: Vec::new(),
     })
@@ -161,6 +173,8 @@ struct ModuleInfo {
     asserted: BTreeSet<String>,
     /// Interface -> implementing machine (`{ Machine -> Interface }`).
     bindings: HashMap<String, String>,
+    /// Machines the module contains.
+    machines: BTreeSet<String>,
 }
 
 impl ModuleInfo {
@@ -168,6 +182,7 @@ impl ModuleInfo {
         match expr {
             ModExpr::Primitive(binds) => {
                 for bind in binds {
+                    self.machines.insert(bind.machine.clone());
                     if let Some(interface) = &bind.interface {
                         self.bindings
                             .insert(interface.clone(), bind.machine.clone());

@@ -1,0 +1,3 @@
+kind: Added
+body: After a check that finds no bug, `party verify` reports how many of the test's states and event handlers some run reached, and names those that no run reached. `--coverage` lists every state and event handler with the number of runs that reached it.
+time: 2026-12-15T10:15:09.630595+01:00
