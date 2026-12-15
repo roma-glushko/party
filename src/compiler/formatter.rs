@@ -4,7 +4,9 @@
 //! - 2-space indentation
 //! - No space before the colon in declarations: `var x: int;`, `event E: int;`
 //! - Opening brace on same line, content on next line
-//! - Blank line before event handlers (on/defer/ignore) that follow entry/exit
+//! - The blank lines of the source are kept, a run of them shrinks to one, and none opens or
+//!   closes a block. Machines, states and functions with a body get one around them, and so does
+//!   the first handler (on/defer/ignore) after entry/exit.
 //! - Empty bodies on one line: `on E do { }`; a body with statements gets lines of its own
 //! - Machine members grouped: variables, then states, then functions
 //!
@@ -145,7 +147,11 @@ struct Gaps {
 /// What separates a list item from the line before it.
 #[derive(Clone, Copy)]
 enum Sep {
+    /// A line break: the item opens its block.
     Line,
+    /// A line break, after a blank line where the source has one.
+    AsInSource,
+    /// A blank line.
     BlankLine,
 }
 
@@ -309,6 +315,44 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// Like `emit_own_lines`, keeping the blank line the source has before each comment, except
+    /// before the first when `at_open`: it opens the file or a block. Returns whether it wrote
+    /// any comment.
+    fn emit_own_lines_spaced(&mut self, comments: &[usize], mut at_open: bool) -> bool {
+        let mut wrote = false;
+        for &i in comments {
+            if self.claimed[i] {
+                continue;
+            }
+            if !at_open && self.blank_line_before(self.comments[i].start) {
+                self.blank_line();
+            }
+            self.claimed[i] = true;
+            self.write_comment(i);
+            self.raw_newline();
+            at_open = false;
+            wrote = true;
+        }
+        wrote
+    }
+
+    /// Write the comments on the lines before an item that starts at `start`, keeping the blank
+    /// lines of the source between them and the item. Must be called at the start of a line.
+    fn emit_leading(&mut self, leading: &[usize], start: usize) {
+        if self.emit_own_lines_spaced(leading, true) && self.blank_line_before(start) {
+            self.blank_line();
+        }
+    }
+
+    /// The source has an empty line just before `pos`: only whitespace, holding at least two
+    /// line breaks, separates it from the code or comment before it.
+    fn blank_line_before(&self, pos: usize) -> bool {
+        let before = &self.source[..pos];
+        let gap = &before[before.trim_end().len()..];
+        let breaks = gap.matches('\n').count() + gap.matches('\r').count();
+        breaks - gap.matches("\r\n").count() >= 2
+    }
+
     /// Unclaimed comments that start in `lo..hi`, in source order.
     fn comments_in(&self, lo: usize, hi: usize) -> Vec<usize> {
         let first = self.comments.partition_point(|c| c.start < lo);
@@ -445,24 +489,37 @@ impl<'a> Formatter<'a> {
         gaps
     }
 
-    /// Start a list item: end the previous line, then write the comments before the item.
-    fn begin_item(&mut self, sep: Sep, leading: &[usize]) {
+    /// Start a list item that starts at `start` in the source: end the previous line as `sep`
+    /// says, then write the comments before the item.
+    fn begin_item(&mut self, sep: Sep, leading: &[usize], start: usize) {
+        let first_line = leading
+            .iter()
+            .find(|&&i| !self.claimed[i])
+            .map_or(start, |&i| self.comments[i].start);
         match sep {
-            Sep::Line => self.newline(),
+            Sep::AsInSource if self.blank_line_before(first_line) => self.blank_line(),
+            Sep::Line | Sep::AsInSource => self.newline(),
             Sep::BlankLine => self.blank_line(),
         }
-        self.emit_own_lines(leading);
+        self.emit_leading(leading, start);
     }
 
     /// Close a `{ ... }` list: the comments after its last item get lines of their own, at the
-    /// list's indentation, then the `}` follows.
-    fn close_block(&mut self, dangling: &[usize]) {
+    /// list's indentation, then the `}` follows. Each comment keeps the blank line the source has
+    /// before it, except the one that opens an `empty` list.
+    fn close_block(&mut self, dangling: &[usize], empty: bool) {
         self.flush_pending();
+        let mut opens = empty;
         for &i in dangling {
             if !self.claimed[i] {
                 self.claimed[i] = true;
-                self.raw_newline();
+                if !opens && self.blank_line_before(self.comments[i].start) {
+                    self.blank_line();
+                } else {
+                    self.raw_newline();
+                }
                 self.write_comment(i);
+                opens = false;
             }
         }
         self.indent -= 1;
@@ -488,15 +545,17 @@ impl<'a> Formatter<'a> {
     fn fmt_program(&mut self, prog: &Program) {
         let spans: Vec<Span> = prog.decls.iter().map(decl_span).collect();
         let mut gaps = self.classify_gaps(None, self.source.len(), &spans);
-        let mut prev_kind = DeclKind::None;
         for (k, decl) in prog.decls.iter().enumerate() {
-            let kind = decl_kind(decl);
-            if k == 0 {
-                self.emit_own_lines(&gaps.leading[k]);
-            } else {
-                let blank = kind != prev_kind || matches!(kind, DeclKind::Machine | DeclKind::Spec);
-                let sep = if blank { Sep::BlankLine } else { Sep::Line };
-                self.begin_item(sep, &gaps.leading[k]);
+            match k.checked_sub(1).map(|prev| &prog.decls[prev]) {
+                None => self.emit_leading(&gaps.leading[k], spans[k].start),
+                Some(prev) => {
+                    let sep = if is_block(prev) || is_block(decl) {
+                        Sep::BlankLine
+                    } else {
+                        Sep::AsInSource
+                    };
+                    self.begin_item(sep, &gaps.leading[k], spans[k].start);
+                }
             }
 
             let out_start = self.output.len();
@@ -508,15 +567,15 @@ impl<'a> Formatter<'a> {
             }
             self.rescue_comments(decl_span(decl), out_start);
             self.pend(std::mem::take(&mut gaps.trailing[k]));
-            prev_kind = kind;
         }
 
         // Comments at the end of the file.
         self.flush_pending();
-        if !self.output.is_empty() {
+        let at_open = self.output.is_empty();
+        if !at_open {
             self.raw_newline();
         }
-        self.emit_own_lines(&gaps.dangling);
+        self.emit_own_lines_spaced(&gaps.dangling, at_open);
         let missed = self.comments_in(0, usize::MAX);
         self.emit_own_lines(&missed);
         if !self.output.ends_with('\n') {
@@ -726,13 +785,14 @@ impl<'a> Formatter<'a> {
         let mut prev_group = None;
         for k in order {
             let group = members[k].group();
-            // Variables go on consecutive lines; everything else is separated by a blank line.
+            // Variables keep the source's blank lines between them; states and functions stand
+            // apart from their neighbours.
             let sep = match prev_group {
                 None => Sep::Line,
-                Some(0) if group == 0 => Sep::Line,
+                Some(0) if group == 0 => Sep::AsInSource,
                 Some(_) => Sep::BlankLine,
             };
-            self.begin_item(sep, &gaps.leading[k]);
+            self.begin_item(sep, &gaps.leading[k], spans[k].start);
             match members[k] {
                 Member::Var(var) => self.fmt_var_decl(var),
                 Member::State(state) => self.fmt_state(state),
@@ -741,7 +801,7 @@ impl<'a> Formatter<'a> {
             self.pend(std::mem::take(&mut gaps.trailing[k]));
             prev_group = Some(group);
         }
-        self.close_block(&gaps.dangling);
+        self.close_block(&gaps.dangling, members.is_empty());
     }
 
     fn fmt_var_decl(&mut self, v: &VarDecl) {
@@ -788,10 +848,12 @@ impl<'a> Formatter<'a> {
             let sep = if is_handler && had_entry_exit {
                 had_entry_exit = false;
                 Sep::BlankLine
-            } else {
+            } else if k == 0 {
                 Sep::Line
+            } else {
+                Sep::AsInSource
             };
-            self.begin_item(sep, &gaps.leading[k]);
+            self.begin_item(sep, &gaps.leading[k], spans[k].start);
             self.fmt_state_item(item);
             self.pend(std::mem::take(&mut gaps.trailing[k]));
 
@@ -799,7 +861,7 @@ impl<'a> Formatter<'a> {
                 had_entry_exit = true;
             }
         }
-        self.close_block(&gaps.dangling);
+        self.close_block(&gaps.dangling, s.items.is_empty());
     }
 
     fn fmt_state_item(&mut self, item: &StateBodyItem) {
@@ -945,17 +1007,17 @@ impl<'a> Formatter<'a> {
         self.indent += 1;
         self.pend(std::mem::take(&mut gaps.open_trailing));
         for (k, var) in var_decls.iter().enumerate() {
-            self.begin_item(Sep::Line, &gaps.leading[k]);
+            self.begin_item(item_sep(k), &gaps.leading[k], spans[k].start);
             self.fmt_var_decl(var);
             self.pend(std::mem::take(&mut gaps.trailing[k]));
         }
         for (j, stmt) in stmts.iter().enumerate() {
             let k = var_decls.len() + j;
-            self.begin_item(Sep::Line, &gaps.leading[k]);
+            self.begin_item(item_sep(k), &gaps.leading[k], spans[k].start);
             self.fmt_stmt(stmt);
             self.pend(std::mem::take(&mut gaps.trailing[k]));
         }
-        self.close_block(&gaps.dangling);
+        self.close_block(&gaps.dangling, spans.is_empty());
     }
 
     // ---- Statements ----
@@ -1146,7 +1208,7 @@ impl<'a> Formatter<'a> {
                     self.classify_gaps(Some(lbrace + 1), span.end.saturating_sub(1), &spans);
                 self.pend(std::mem::take(&mut gaps.open_trailing));
                 for (k, case) in cases.iter().enumerate() {
-                    self.begin_item(Sep::Line, &gaps.leading[k]);
+                    self.begin_item(item_sep(k), &gaps.leading[k], case.span.start);
                     self.header_comments(case.span.start, case.handler.body.span.start);
                     self.push("case ");
                     self.push(&case.events.join(", "));
@@ -1154,7 +1216,7 @@ impl<'a> Formatter<'a> {
                     self.fmt_handler_params_and_body(&case.handler.param, &case.handler.body);
                     self.pend(std::mem::take(&mut gaps.trailing[k]));
                 }
-                self.close_block(&gaps.dangling);
+                self.close_block(&gaps.dangling, cases.is_empty());
             }
             // Blocks leave empty statements out; elsewhere (`if (c) ;`) the `;` is the body.
             Stmt::NoStmt(_) => self.push(";"),
@@ -1487,31 +1549,19 @@ impl<'a> Formatter<'a> {
 
 // ---- Helpers ----
 
-#[derive(PartialEq, Clone, Copy)]
-enum DeclKind {
-    None,
-    Type,
-    Event,
-    Machine,
-    Spec,
-    Fun,
-    Module,
-    Other,
+/// A declaration printed as a block of lines: a machine, or a function with a body. A blank line
+/// sets it apart from its neighbours.
+fn is_block(decl: &TopDecl) -> bool {
+    match decl {
+        TopDecl::MachineDecl(_) | TopDecl::SpecMachineDecl(_) => true,
+        TopDecl::FunDecl(f) => f.body.is_some(),
+        _ => false,
+    }
 }
 
-fn decl_kind(decl: &TopDecl) -> DeclKind {
-    match decl {
-        TopDecl::TypeDef(_) | TopDecl::EnumTypeDef(_) => DeclKind::Type,
-        TopDecl::EventDecl(_) | TopDecl::EventSetDecl(_) => DeclKind::Event,
-        TopDecl::InterfaceDecl(_) => DeclKind::Other,
-        TopDecl::MachineDecl(_) => DeclKind::Machine,
-        TopDecl::SpecMachineDecl(_) => DeclKind::Spec,
-        TopDecl::FunDecl(_) => DeclKind::Fun,
-        TopDecl::ModuleDecl(_) | TopDecl::TestDecl(_) | TopDecl::ImplementationDecl(_) => {
-            DeclKind::Module
-        }
-        TopDecl::GlobalParamDecl(_) => DeclKind::Other,
-    }
+/// The separator before the `k`th item of a list whose items keep the source's blank lines.
+fn item_sep(k: usize) -> Sep {
+    if k == 0 { Sep::Line } else { Sep::AsInSource }
 }
 
 fn decl_span(decl: &TopDecl) -> Span {

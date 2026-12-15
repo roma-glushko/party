@@ -1,0 +1,3 @@
+kind: Changed
+body: '`party format` keeps the blank lines you write between declarations, comments, variables, handlers and statements, and shrinks a run of blank lines to one. Before, it removed every blank line except those its own rules add, which merged separate comment blocks and left a doc comment directly under the declaration above it. It still adds a blank line around machines, states and functions with a body, but no longer between a type and the events declared after it.'
+time: 2026-12-15T18:58:38.992609+01:00

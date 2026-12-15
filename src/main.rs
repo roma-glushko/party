@@ -49,8 +49,10 @@ enum Command {
     /// By default, formats files in place. Use --check to verify
     /// formatting without modifying files (useful in CI).
     ///
-    /// Style: 2-space indent, consistent spacing, blank lines
-    /// between state handlers, empty bodies on one line.
+    /// Style: 2-space indent and consistent spacing. Blank lines stay
+    /// where you put them; a run of blank lines shrinks to one.
+    /// Machines, states and functions get a blank line around them.
+    /// Empty bodies go on one line.
     Format {
         /// .p file or directory containing .p files
         path: PathBuf,

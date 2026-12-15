@@ -704,6 +704,221 @@ fn format_preserves_blank_lines_between_kinds() {
 }
 
 #[test]
+fn blank_lines_the_author_wrote_are_kept() {
+    // Between declarations of one kind, between comment blocks, under a section divider, between
+    // handlers, between groups of variables and inside bodies. A type and the events that carry
+    // it stay together.
+    let source = "\
+// Copyright 2026 Example
+// SPDX-License-Identifier: Apache-2.0
+
+// What this file models, in one paragraph that is not about the first type.
+
+// A request and the events that carry it.
+type tRequest = (client: machine, call: int);
+event eRequest: tRequest;
+event eResponse: int;
+
+fun Double(value: int): int {
+  return value * 2;
+}
+
+// Triple is documented, and stands apart from Double.
+fun Triple(value: int): int {
+  return value * 3;
+}
+
+machine Server {
+  var calls: int;
+
+  // The last request, kept apart from the counter above.
+  var last: tRequest;
+
+  start state Serving {
+    entry {
+      calls = 0;
+    }
+
+    on eRequest do (request: tRequest) {
+      var reply: int;
+
+      // Step one: count the call.
+      calls = calls + 1;
+      last = request;
+
+      // Step two: answer it.
+      reply = Triple(Double(request.call));
+      send request.client, eResponse, reply;
+    }
+
+    on eResponse do (value: int) {
+      assert value >= 0;
+    }
+  }
+
+  // --- Helpers ---
+
+  fun Reset() {
+    calls = 0;
+  }
+}
+
+test tcOne [main = Server]: { Server };
+
+test tcTwo [main = Server]: { Server };
+";
+    assert_eq!(format_checked(source), source);
+}
+
+#[test]
+fn blank_lines_collapse_and_never_open_or_close_a_block() {
+    let input = "
+
+
+// header
+
+
+event E;
+
+
+
+event F;
+machine M {
+
+  var x: int;
+
+
+  var y: int;
+
+  start state S {
+
+    on E do {
+
+      x = 1;
+
+
+      y = 2;
+
+    }
+
+  }
+
+}
+
+
+";
+    let expected = "\
+// header
+
+event E;
+
+event F;
+
+machine M {
+  var x: int;
+
+  var y: int;
+
+  start state S {
+    on E do {
+      x = 1;
+
+      y = 2;
+    }
+  }
+}
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn blank_lines_before_comments_that_end_a_block_or_the_file_are_kept() {
+    let input = "\
+machine M {
+  start state S {
+    entry {
+      Work();
+
+      // Nothing more to do.
+    }
+
+    on E do {
+
+      // Only this comment.
+    }
+  }
+}
+
+// The end.
+";
+    let expected = "\
+machine M {
+  start state S {
+    entry {
+      Work();
+
+      // Nothing more to do.
+    }
+
+    on E do {
+      // Only this comment.
+    }
+  }
+}
+
+// The end.
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
+fn blocks_stand_apart_from_their_neighbours() {
+    // Machines, states and functions with a body get a blank line around them, and so does the
+    // first handler after an entry or exit, even when the source has none.
+    let input = "\
+event E;
+fun Helper() { Work(); }
+fun Other() { Work(); }
+machine M { var x: int; start state S { entry { Work(); } on E goto S; } fun F() { Work(); } }
+type T = int;
+fun Foreign(): int;
+fun Foreign2(): int;
+";
+    let expected = "\
+event E;
+
+fun Helper() {
+  Work();
+}
+
+fun Other() {
+  Work();
+}
+
+machine M {
+  var x: int;
+
+  start state S {
+    entry {
+      Work();
+    }
+
+    on E goto S;
+  }
+
+  fun F() {
+    Work();
+  }
+}
+
+type T = int;
+fun Foreign(): int;
+fun Foreign2(): int;
+";
+    assert_eq!(format_checked(input), expected);
+}
+
+#[test]
 fn format_idempotent_on_testdata() {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     let file = testdata.join("Integration/Correct/PingPong/PingPong.p");
@@ -1037,7 +1252,8 @@ machine M {
 
 #[test]
 fn comments_stay_with_regrouped_machine_members() {
-    // Members are printed as variables, states, functions; each keeps its own comments.
+    // Members are printed as variables, states, functions; each keeps its own comments, and the
+    // blank line before it.
     let input = "\
 event E;
 
@@ -1066,6 +1282,7 @@ event E;
 
 machine Main {
   var a: int;
+
   // late var comment
   var b: int;
 
